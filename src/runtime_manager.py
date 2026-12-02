@@ -124,7 +124,7 @@ class Worker:
                     (base / filename).unlink(missing_ok=True)
                 self.run_id = uuid.uuid4().hex
                 self.busy = True
-            elif command in ('disconnect', 'shutdown'):
+            elif command in ('stop', 'disconnect', 'shutdown'):
                 self.cancelled = self.run_id
             run_id = self.run_id
         if not self.ready.wait(30) or self.process.poll() is not None:

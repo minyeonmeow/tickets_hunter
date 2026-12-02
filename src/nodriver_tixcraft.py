@@ -36,6 +36,8 @@ import util
 import settings
 import standard_time
 from NonBrowser import NonBrowser
+from tixcraft_api import page_identity as tixcraft_page_identity
+from tixcraft_urls import get_tixcraft_restart_activity_url, is_tixcraft_restart_source_url
 
 
 from nodriver_common import *
@@ -47,6 +49,7 @@ from platforms.ticketplus import *
 from platforms.funone import *
 from platforms.kktix import *
 from platforms.tixcraft import *
+from platforms.tixcraft import _tixcraft_runtime_guards
 from platforms.ibon import *
 from platforms.kham import *
 from platforms.hkticketing import *
@@ -806,6 +809,58 @@ async def _run_current_url(tab, config, session):
         return await nodriver_current_url(tab, config)
 
 
+async def _return_to_tixcraft_activity(tab, config, activity_url):
+    """Navigate this attached tab only after verifying the activity and submit state."""
+    unknown = ("waiting_manual", "無法確認目前拓元分頁或送出狀態，請在原分頁確認後再開始。")
+    checkout = ("checkout_detached", "原分頁仍在拓元結帳頁，請先手動處理訂單，再返回活動頁開始。")
+    pending = ("waiting_manual", "拓元上一筆送出結果尚未確認，請先在原分頁確認訂單狀態。")
+    try:
+        source, loader, _ = await asyncio.wait_for(tixcraft_page_identity(tab), timeout=2)
+        if is_tixcraft_checkout_url(source):
+            return checkout
+        if _tixcraft_runtime_guards().get('tixcraft_submit_pending'):
+            return pending
+        if not is_tixcraft_restart_source_url(source, activity_url):
+            return ("waiting_manual", "請在原分頁確認上一筆訂單，並開啟已設定的拓元活動後再開始。")
+        if await check_and_handle_pause(config) or await check_and_handle_quit(config):
+            return unknown
+
+        # Check the current page and lock again in the same browser task as the navigation.
+        navigation = r'''((source, activity) => {
+            const key = 'ticketsHunter.tixcraft.submit';
+            if (location.href !== source || document.readyState === 'loading' ||
+                /^(?:Pardon Our Interruption|Access Denied|Just a moment)/i.test(document.title)) return 'unknown';
+            if (sessionStorage.getItem(key) !== null || window[Symbol.for(key)] !== undefined) return 'pending';
+            if (location.origin + location.pathname.replace(/\/$/, '') === activity) return 'ready';
+            location.assign(activity);
+            return 'navigating';
+        })(ARGUMENTS)'''
+        arguments = ', '.join(map(json.dumps, (source, activity_url)))
+        result = await asyncio.wait_for(tab.evaluate(navigation.replace('ARGUMENTS', arguments)), timeout=3)
+        if result == 'ready':
+            return None
+        if result == 'pending':
+            return pending
+        if result != 'navigating':
+            return unknown
+
+        deadline = time.monotonic() + 8
+        target_path = urllib.parse.urlsplit(activity_url).path
+        while time.monotonic() < deadline:
+            if await check_and_handle_pause(config) or await check_and_handle_quit(config):
+                break
+            current, current_loader, _ = await asyncio.wait_for(tixcraft_page_identity(tab), timeout=2)
+            if is_tixcraft_checkout_url(current):
+                return checkout
+            if (current_loader != loader and get_tixcraft_restart_activity_url(current)
+                    and urllib.parse.urlsplit(current).path.rstrip('/') == target_path):
+                return None
+            await asyncio.sleep(0.1)
+    except Exception:
+        pass
+    return unknown
+
+
 async def main(args, ocr_loader=None):
     session = {"heartbeat": "heartbeat.txt", "ocr_loader": ocr_loader}
     try:
@@ -815,12 +870,18 @@ async def main(args, ocr_loader=None):
         raise
     finally:
         await _disconnect_platform_run(session)
+        checkout_handoff = session.get("tixcraft_checkout_handoff", False)
+        disconnected = False
         try:
             await asyncio.wait_for(nodriver_ticketplus_retry_reset(), timeout=0.7)
         except (Exception, asyncio.CancelledError):
             pass
         try:
-            await asyncio.wait_for(nodriver_disconnect_browser(session.get("browser")), timeout=3)
+            await asyncio.wait_for(
+                nodriver_disconnect_browser(session.get("browser"), preserve_process=checkout_handoff),
+                timeout=4 if checkout_handoff else 3,
+            )
+            disconnected = True
         except (Exception, asyncio.CancelledError):
             pass
         finally:
@@ -829,7 +890,17 @@ async def main(args, ocr_loader=None):
         if session.get("owns_state") and session.get("heartbeat"):
             util.force_remove_file(util.get_instance_state_path(session["heartbeat"]))
         if session.get("owns_state") and util.read_instance_status().get("state") != "error":
-            util.write_instance_status("stopped")
+            restart_notice = session.get("tixcraft_restart_notice")
+            if restart_notice:
+                state, message = restart_notice
+                util.write_instance_status(state if disconnected else "waiting_manual", message)
+            elif checkout_handoff:
+                message = "已進入拓元結帳頁，請在原分頁手動確認資料與付款。"
+                if disconnected:
+                    message += " 自動化已斷開，Chrome 保持開啟。"
+                util.write_instance_status("checkout_detached" if disconnected else "waiting_manual", message)
+            else:
+                util.write_instance_status("stopped")
         if session.get("instance_lock"):
             session['instance_lock'].close()
 
@@ -886,10 +957,19 @@ async def _run_bot(args, session):
 
     driver = None
     tab = None
+    restart_activity_url = None
     if not config_dict is None:
         sandbox = False
         conf = get_extension_config(config_dict, args)
         external_browser = bool(conf.host and conf.port)
+        if getattr(args, "return_to_activity", False):
+            restart_activity_url = get_tixcraft_restart_activity_url(config_dict.get("homepage"))
+            expected = getattr(args, "restart_activity_url", None)
+            if not external_browser or not restart_activity_url or (expected is not None and restart_activity_url != expected):
+                message = "無法確認原瀏覽器及已設定的拓元活動，請確認設定後再開始。"
+                util.write_instance_status("error", message)
+                logger.error(message)
+                return
         external_disconnected = False
         external_target_id = None
         if external_browser:
@@ -954,6 +1034,11 @@ async def _run_bot(args, session):
         sys.exit()
 
     session.update(tab=tab, browser=driver)
+    if restart_activity_url:
+        notice = await _return_to_tixcraft_activity(tab, config_dict, restart_activity_url)
+        if notice:
+            session["tixcraft_restart_notice"] = notice
+            return
     util.write_instance_status("starting", "瀏覽器已連接，正在準備搶票。")
     url = ""
     last_url = ""
@@ -1197,6 +1282,9 @@ async def _run_bot(args, session):
         if tixcraft_family:
             is_quit_bot = await nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser)
             if is_quit_bot:
+                if is_tixcraft_checkout_url(url):
+                    session["tixcraft_checkout_handoff"] = True
+                    return
                 tixcraft_handoff_done = True
                 is_quit_bot = False
 

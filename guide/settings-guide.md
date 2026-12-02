@@ -1334,65 +1334,33 @@ netsh interface ipv4 show excludedportrange protocol=tcp
 
 ### Telegram Bot 通知
 
-> ⭐ v2026.03 新增
-
 #### Telegram Bot Token（telegram_bot_token）
 型別：字串 | 預設：空白
 
-Telegram Bot 的 API Token。留空則停用 Telegram 通知。
-
-在圖形介面中顯示為：**Telegram Bot Token**（文字框）
+由 BotFather 核發的 Token，用於辨識並授權您的 Bot。請保管好 Token。
 
 #### Telegram Chat ID（telegram_chat_id）
 型別：字串 | 預設：空白
 
-接收通知的 Telegram 聊天室 ID。多個 ID 請用逗號隔開。
+接收通知的 Telegram 聊天室 ID。Telegram 通知需要同時填寫 **Bot Token** 和 **Chat ID**。要通知多個聊天室，可用逗號隔開各個 ID，例如 `123456789, 987654321`。
 
-在圖形介面中顯示為：**Telegram Chat ID**（文字框 + 測試按鈕）
+#### 已有 Bot Token 時的設定步驟
 
-**功能說明**：
-- **訂單成功時**：傳送「[平台名稱] order success! Please checkout and pay ASAP」
-- 支援同時傳送到多個聊天室（逗號分隔 ID）
-- 通知不會影響搶票流程（使用非同步傳送，3 秒逾時）
-- 可與 Discord 通知同時啟用，兩者互不影響
+1. 在 Telegram 開啟您自己的 Bot 私訊，按 **開始（Start）** 或傳送 `/start`。如果 Bot 只用來發通知，沒有收到 `/start` 的回覆是正常的。
+2. 在 Tickets Hunter 的「進階設定」貼上 **Telegram Bot Token**，按 **取得 Chat ID**。這一步只查詢 Bot 已收到的訊息，並從 Telegram 回傳的紀錄取得聊天室 ID。出現多個聊天室時，選擇您要接收通知的聊天室。
+3. 按 **測試** 傳送測試通知。確認在 Telegram 收到後，按 **儲存設定**。
 
-**如何建立 Telegram Bot**：
+**群組通知**可先將同一個 Bot 加入群組，在群組內傳送 `/start@您的Bot帳號`，再按 **取得 Chat ID** 選擇該群組。群組 ID 通常是負數，請一併保留負號。 [Telegram 群組訊息說明](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get)
 
-1. **開啟 BotFather**
-   - 在 Telegram 搜尋 `@BotFather` 並開啟對話
-   - 或直接點擊：https://t.me/BotFather
+如果查不到聊天室，請確認 Token 屬於您剛開啟的 Bot，重新傳送 `/start` 後再查詢。若該 Bot 已設定 Webhook，或另一個服務正在讀取同一個 Bot 的更新，這個按鈕可能無法取得該筆紀錄。此時可從既有服務取得 Chat ID，回到設定頁手動填入。 [Telegram Bot API](https://core.telegram.org/bots/api#getupdates)
 
-2. **建立新 Bot**
-   - 傳送 `/newbot`
-   - 依照提示輸入 Bot 名稱（顯示名稱）
-   - 再輸入 Bot 使用者名稱（必須以 `bot` 結尾，例如 `MyTicketBot`）
+拓元（TixCraft）確認進入結帳頁後會發出通知，提醒您回到原分頁手動確認資料與付款。您可同時啟用 Telegram 與 Discord 通知。
 
-3. **取得 Bot Token**
-   - BotFather 會回覆一串 Token，格式類似：`123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11`
-   - 複製這串 Token 貼到設定介面的「Telegram Bot Token」欄位
+#### 用 Telegram 重新開始拓元流程
 
-4. **取得 Chat ID**
-   - 在 Telegram 搜尋 `@userinfobot` 或 `@RawDataBot` 並開啟對話
-   - 傳送任意訊息，Bot 會回覆您的 Chat ID（一串數字）
-   - 如果要傳送到群組，先將您的 Bot 加入群組，再用 `@RawDataBot` 在群組中取得群組 Chat ID（通常為負數）
+「Telegram 重新開始」預設關閉，適用於原始碼版的 `default` 拓元設定。請在瀏覽器連線選擇「連接既有 Chrome」，保留拓元常駐模式，並設定拓元的活動詳情或場次頁網址。填入 Bot Token 和單一私人 Chat ID（正整數），開啟此選項並儲存。
 
-5. **跟 Bot 對話（必要）**
-   - 在 Telegram 搜尋您剛建立的 Bot（用 `@您的Bot名稱`）
-   - 按下 **Start** 或傳送 `/start`
-   - ⚠️ **未執行此步驟，Bot 無法傳送訊息給您**（Telegram API 限制：Bot 只能回覆曾主動對話過的使用者）
-
-6. **貼到設定介面**
-   - 在「進階設定」頁籤找到「Telegram Bot Token」和「Telegram Chat ID」
-   - 分別貼上 Token 和 Chat ID
-   - 點擊「測試」按鈕確認設定正確
-   - 儲存設定
-
-**注意事項**：
-- Bot Token 是敏感資訊，請勿分享給他人
-- 多個 Chat ID 之間用逗號隔開，例如：`123456789, 987654321`
-- 留空 Token 或 Chat ID 則停用 Telegram 通知
-- 通知失敗不會影響搶票流程
-- 如果測試顯示「chat not found」，請確認您已跟 Bot 對話過（步驟 5）
+保持設定頁與原 Chrome 分頁開啟。在儲存的私人聊天中向自己的 Bot 傳送 `/restart`，程式會停止目前任務，在原分頁回到已設定的活動頁，再依設定開始新一輪。若分頁仍在排隊、結帳，或有尚待確認的送出，Bot 會請您先在 Chrome 確認結果。若 Bot 已使用 Webhook 或由其他服務接收指令，請另外使用一個 Bot 接收 `/restart`。
 
 ---
 

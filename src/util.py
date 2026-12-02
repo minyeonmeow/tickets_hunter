@@ -2545,12 +2545,14 @@ def send_discord_webhook_async(
     platform_name: str,
     timeout: float = 3.0,
     verbose: bool = False,
-    custom_message: str = None
+    custom_message: str = None,
+    *,
+    keep_alive: bool = False,
 ) -> None:
     """
     Send Discord Webhook notification asynchronously.
 
-    Uses a daemon thread to send without blocking the main flow.
+    Sends without blocking the main flow. keep_alive lets an exiting worker finish sending.
     Failures are handled silently without raising exceptions.
 
     Args:
@@ -2569,7 +2571,7 @@ def send_discord_webhook_async(
         target=send_discord_webhook,
         args=(webhook_url, stage, platform_name),
         kwargs={"timeout": timeout, "verbose": verbose, "custom_message": custom_message},
-        daemon=True
+        daemon=not keep_alive
     )
     thread.start()
 
@@ -2660,12 +2662,14 @@ def send_telegram_message_async(
     platform_name: str,
     timeout: float = 3.0,
     verbose: bool = False,
-    custom_message: str = None
+    custom_message: str = None,
+    *,
+    keep_alive: bool = False,
 ) -> None:
     """
     Send Telegram Bot notification asynchronously.
 
-    Uses a daemon thread to send without blocking the main flow.
+    Sends without blocking the main flow. keep_alive lets an exiting worker finish sending.
 
     Args:
         bot_token: Telegram Bot API token
@@ -2683,7 +2687,7 @@ def send_telegram_message_async(
         target=send_telegram_message,
         args=(bot_token, chat_id, stage, platform_name),
         kwargs={"timeout": timeout, "verbose": verbose, "custom_message": custom_message},
-        daemon=True
+        daemon=not keep_alive
     )
     thread.start()
 

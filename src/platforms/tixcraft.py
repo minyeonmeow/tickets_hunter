@@ -73,6 +73,7 @@ __all__ = [
     "nodriver_tixcraft_ticket_main_ocr",
     "nodriver_tixcraft_main",
     "nodriver_tixcraft_disconnect",
+    "is_tixcraft_checkout_url",
     "nodriver_ticketmaster_check_ip_block",
 ]
 
@@ -3302,7 +3303,8 @@ def _tixcraft_disconnect_parameters(force=False):
 
 async def _tixcraft_finish_disconnect(config_dict):
     for key in ('tixcraft_submit_pending', 'tixcraft_submit_generation', 'tixcraft_pending_notice',
-                'tixcraft_ticket_selection', 'tixcraft_manual_captcha', 'captcha_rejected_notice'):
+                'tixcraft_submission_rejection', 'tixcraft_ticket_selection', 'tixcraft_manual_captcha',
+                'captcha_rejected_notice'):
         _state.pop(key, None)
     _state['captcha_alert_detected'] = False
     _state['ocr_completed_url'] = ''
@@ -3345,43 +3347,146 @@ async def _tixcraft_mark_submission_rejected(tab):
         pass
 
 
-async def _tixcraft_submission_handoff(tab):
+def is_tixcraft_checkout_url(url):
+    try:
+        page = urlsplit(url)
+        return (
+            page.scheme == "https"
+            and page.hostname in ("tixcraft.com", "www.tixcraft.com")
+            and page.port in (None, 443)
+            and page.path.rstrip("/").lower() == "/ticket/checkout"
+        )
+    except ValueError:
+        return False
+
+
+async def _tixcraft_submission_handoff(tab, *, tixcraft_only=False):
     """已到實際結帳頁才交接；清除提交鎖不代表訂單付款完成。"""
     try:
         cleared = await tab.evaluate(r'''(() => {
-            if(!/^\/ticket\/checkout(?:\/|$)/i.test(location.pathname))return false;
+            if (!/^\/ticket\/checkout\/?$/i.test(location.pathname)) return false;
+            if (TIXCRAFT_ONLY && (location.protocol !== 'https:' || location.port
+                || !['tixcraft.com', 'www.tixcraft.com'].includes(location.hostname)
+                || !document.body || document.readyState === 'loading')) return false;
             const key='ticketsHunter.tixcraft.submit';
             sessionStorage.removeItem(key);delete window[Symbol.for(key)];return true;
-        })()''')
+        })()'''.replace("TIXCRAFT_ONLY", json.dumps(tixcraft_only)))
     except Exception:
         return False
     if cleared:
         _state.pop('tixcraft_submit_pending', None)
         _state.pop('tixcraft_pending_notice', None)
+        _state.pop('tixcraft_submission_rejection', None)
     return bool(cleared)
 
 
-async def _tixcraft_mark_submission_failed(tab):
+async def _tixcraft_mark_submission_failed(tab, rejection=None):
     """明確售完且視窗已關閉後，僅解除同場次同分頁的上一筆鎖。"""
     try:
         cleared = await tab.evaluate(r'''(() => {
+            const rejection=REJECTION;
             const key='ticketsHunter.tixcraft.submit',r=window[Symbol.for(key)];
             const saved=JSON.parse(sessionStorage.getItem(key)||'null');
             if(!saved||r&&r.nonce!==saved.nonce)return false;
             const previous=new URL(saved.route),parts=location.pathname.split('/').filter(Boolean);
             const old=previous.pathname.split('/').filter(Boolean);
-            if(previous.origin!==location.origin||old[0]!=='ticket'||old[1]!=='ticket'||
-               parts[0]!=='ticket'||!['ticket','area'].includes(parts[1])||
-               parts[2]!==old[2]||parts[3]!==old[3])return false;
+            if(previous.origin!==location.origin||old[0]!=='ticket'||old[1]!=='ticket')return false;
+            const sameSession=parts[0]==='ticket'&&parts[2]===old[2]&&parts[3]===old[3];
+            if(rejection){
+                if (previous.href!==rejection.route || previous.origin!==rejection.origin ||
+                    (saved.instanceId && saved.instanceId!==rejection.instance)) return false;
+                const matchingReferrer=document.referrer&&new URL(document.referrer).href===previous.href;
+                if (rejection.source === 'check') {
+                    if (!sameSession || !['area','verify'].includes(parts[1])) return false;
+                } else if (rejection.source === 'game') {
+                    const fromGame=parts.length===3&&parts[0]==='activity'&&parts[1]==='game'&&parts[2]===old[2];
+                    if (!fromGame || !matchingReferrer) return false;
+                } else {
+                    const fromOrder=location.pathname.replace(/\/$/,'')==='/ticket/order'&&matchingReferrer;
+                    if (!fromOrder && !(sameSession && ['ticket','area','verify'].includes(parts[1]))) return false;
+                }
+            } else if (!sameSession || !['ticket','area'].includes(parts[1])) return false;
             sessionStorage.removeItem(key);delete window[Symbol.for(key)];return true;
-        })()''')
+        })()'''.replace('REJECTION', json.dumps(rejection)))
     except Exception:
         return False
     if cleared:
         _state.pop('tixcraft_submit_pending', None)
+        _state.pop('tixcraft_submit_generation', None)
         _state.pop('tixcraft_pending_notice', None)
+        _state.pop('tixcraft_submission_rejection', None)
         util.write_instance_status('running', '網站已明確回覆票券售完，重新偵測票況。')
     return bool(cleared)
+
+
+def _tixcraft_stock_cooldown(config_dict):
+    interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
+    if interval > 0:
+        _state["sold_out_cooldown_until"] = time.time() + interval
+
+
+async def _watch_tixcraft_order_check(tab, config_dict):
+    """Observe the site's existing queue response, even if the alert is closed manually."""
+    if _state.get("order_check_watch", {}).get("tab") is tab:
+        return
+    watch = {"tab": tab, "requests": {}}
+    _state["order_check_watch"] = watch
+    requests = watch["requests"]
+
+    def request(event, *_):
+        if _state.get("order_check_watch") is not watch:
+            return
+        pending = _state.get("tixcraft_submit_pending")
+        if not pending or event.request.method != "GET" or event.type_ != cdp.network.ResourceType.XHR:
+            return
+        ticket_url = pending.split("|", 1)[0]
+        ticket = urlsplit(ticket_url)
+        origin = f"{ticket.scheme}://{ticket.netloc}"
+        if (
+            ticket.scheme != "https"
+            or ticket.netloc.lower() not in ("tixcraft.com", "www.tixcraft.com")
+            or event.request.url != origin + "/ticket/check"
+            or event.document_url.rstrip("/") != origin + "/ticket/order"
+        ):
+            return
+        if len(requests) >= 4:
+            requests.pop(next(iter(requests)))
+        requests[event.request_id] = (pending, ticket_url, origin, event.loader_id, False)
+
+    def response(event, *_):
+        record = requests.get(event.request_id)
+        if (record and event.response.status == 200 and event.loader_id == record[3]
+                and event.response.url == record[2] + "/ticket/check"):
+            requests[event.request_id] = (*record[:4], True)
+
+    async def finished(event, *_):
+        record = requests.pop(event.request_id, None)
+        if not record or not record[4] or _state.get("order_check_watch") is not watch:
+            return
+        pending, ticket_url, origin, _, _ = record
+        if _state.get("tixcraft_submit_pending") != pending:
+            return
+        try:
+            body, encoded = await tab.send(cdp.network.get_response_body(event.request_id))
+            if encoded:
+                body = base64.b64decode(body).decode("utf-8")
+            if len(body) > 4096 or not ticket_http.is_order_stock_rejection(json.loads(body), ticket_url):
+                return
+        except Exception:
+            return
+        if _state.get("order_check_watch") is watch and _state.get("tixcraft_submit_pending") == pending:
+            _state["tixcraft_submission_rejection"] = {
+                "source": "check", "origin": origin, "route": ticket_url, "instance": util.get_instance_id(),
+            }
+            _tixcraft_stock_cooldown(config_dict)
+
+    tab.add_handler(cdp.network.RequestWillBeSent, request)
+    tab.add_handler(cdp.network.ResponseReceived, response)
+    tab.add_handler(cdp.network.LoadingFinished, finished)
+    try:
+        await tab.send(cdp.network.enable())
+    except Exception:
+        util.create_debug_logger(config_dict).log("[TIXCRAFT] Order response observer could not be enabled")
 
 
 def _tixcraft_pending_notice(config_dict, identity, source='saved'):
@@ -3390,6 +3495,9 @@ def _tixcraft_pending_notice(config_dict, identity, source='saved'):
     _state['tixcraft_pending_notice'] = identity
     if source == 'read_failure':
         message = '暫時無法讀取頁面與送出狀態，正在重新確認，暫不送出；這不代表已經送出購票。'
+    elif source == 'previous_document':
+        message = ('這個分頁保留了前一次載入時的送出紀錄。本次尚未再次送出。'
+                   '請先查看拓元的排隊或訂單結果；若確認沒有訂單，可按「斷開瀏覽器」後在原分頁重新開始。')
     else:
         origins = {'saved': '瀏覽器保留的紀錄', 'active': '本頁送出紀錄', 'python': '程式保留的待確認指令'}
         message = ('上一筆送出尚待網站確認（' + origins.get(source, '待確認紀錄') +
@@ -3416,7 +3524,8 @@ async def _tixcraft_submission_pending(tab, config_dict=None):
                 return {documentId:doc,pending:false,released:true};
             }
             return {documentId:doc,pending:!!saved||!!r,rejected,nonce:saved?.nonce,
-                source:saved?'saved':r?'active':null,resetToken:saved?.resetToken??r?.resetToken??null,
+                source:r?'active':saved?.documentId&&saved.documentId!==doc?'previous_document':saved?'saved':null,
+                resetToken:saved?.resetToken??r?.resetToken??null,
                 released:reset.cleared,releaseReason:reset.cleared?'disconnect':null};
         })()'''.replace('RESET_LOGIC', CONST_TIXCRAFT_DISCONNECT_RESET_JS).replace(
             'RESET_DATA', json.dumps(_tixcraft_disconnect_parameters())).replace('CAPTCHA_ID', CONST_TIXCRAFT_CAPTCHA_ID_JS))
@@ -3897,13 +4006,31 @@ async def nodriver_ticketmaster_check_ip_block(tab, config_dict, current_url="")
         return False
 
 
-async def _tixcraft_checkout_handoff(tab, config_dict):
+async def _stop_tixcraft_catalog_reads():
+    catalog = _state.pop("http_catalog", {})
+    capture = _state.pop("http_entry_capture", {})
+    tasks = {task for task in (catalog.get("task"), capture.get("future")) if task and not task.done()}
+    if not tasks:
+        return
+    for task in tasks:
+        task.cancel()
+    _, pending = await asyncio.wait(tasks, timeout=0.3)
+    for task in pending:
+        # A cancelled read can still be closing its CDP response stream.
+        task.cancel()
+    if pending:
+        await asyncio.sleep(0)
+
+
+async def _tixcraft_checkout_handoff(tab, config_dict, *, auto_detach=False):
     """到結帳頁只交接，不操作付款方式、結帳表單或訂單取消。"""
-    if not await _tixcraft_submission_handoff(tab):
+    if not await _tixcraft_submission_handoff(tab, tixcraft_only=auto_detach):
         return False
     if _state.get('handoff_ready'):
         return True
     _state['handoff_ready'] = True
+    if auto_detach:
+        await _stop_tixcraft_catalog_reads()
     message = '[TIXCRAFT] 已進入結帳頁，請手動確認資料與付款；尚未確認訂單或付款完成。'
     util.write_instance_status('waiting_manual', message)
     util.create_debug_logger(enabled=True).log(message)
@@ -3914,8 +4041,8 @@ async def _tixcraft_checkout_handoff(tab, config_dict):
         advanced[key] = message + ('\n' + custom if custom else '')
     if advanced.get('play_sound', {}).get('order'):
         play_sound_while_ordering(config_dict)
-    send_discord_notification(notification_config, 'order', 'TixCraft')
-    send_telegram_notification(notification_config, 'order', 'TixCraft')
+    send_discord_notification(notification_config, 'order', 'TixCraft', keep_alive=auto_detach)
+    send_telegram_notification(notification_config, 'order', 'TixCraft', keep_alive=auto_detach)
     return True
 
 
@@ -3924,9 +4051,18 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
     if await _tixcraft_actions_paused(config_dict):
         return False
 
+    page = urlsplit(url)
+    verify_route = (page.hostname, page.path.rstrip('/')) if page.path.startswith('/ticket/verify/') else None
+    if _state.get('verify_route') != verify_route:
+        # HTTP-handled pages can return early. Reset attempts when leaving verification.
+        _state['verify_route'] = verify_route
+        _state['fail_list'] = []
+
     if _state.get('handoff_ready'):
         return True
-    if url.split('?', 1)[0].rstrip('/').endswith('/ticket/checkout'):
+    if is_tixcraft_checkout_url(url):
+        return await _tixcraft_checkout_handoff(tab, config_dict, auto_detach=True)
+    if urlsplit(url).path.rstrip('/').endswith('/ticket/checkout'):
         return await _tixcraft_checkout_handoff(tab, config_dict)
 
     debug = util.create_debug_logger(config_dict)
@@ -3969,6 +4105,21 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
         # Issue #188: Detect sold out alerts to add cooldown delay
         sold_out_keywords = ['售完', '已售完', '選購一空', 'sold out', 'no tickets']
         is_sold_out_alert = any(kw in alert_message_lower for kw in sold_out_keywords)
+        source = urlsplit(event.url or current_url)
+        official_alert = (
+            event.type_ == cdp.page.DialogType.ALERT
+            and source.scheme == 'https'
+            and source.netloc.lower() in ('tixcraft.com', 'www.tixcraft.com')
+        )
+        quantity_rejection = (
+            official_alert and source.path.rstrip('/') == '/ticket/order'
+            and re.fullmatch(r'您的選購條件已無足夠數量\s*\[#E000[23]\]', event.message.strip(), re.I) is not None
+        )
+        game_rejection = (
+            official_alert
+            and re.fullmatch(r'/activity/game/[^/]+/?', source.path) is not None
+            and event.message.strip().rstrip('!！。') == '此場次/區域已售完'
+        )
 
         # Dismiss the alert - try multiple times with small delays
         dismiss_success = False
@@ -3994,16 +4145,21 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
 
         if is_captcha_error and dismiss_success:
             await _tixcraft_mark_submission_rejected(tab)
+        elif (quantity_rejection or game_rejection) and dismiss_success and _state.get('tixcraft_submit_pending'):
+            rejection = {
+                'source': 'game' if game_rejection else 'order',
+                'origin': f'{source.scheme}://{source.netloc.lower()}',
+                'route': _state['tixcraft_submit_pending'].split('|', 1)[0],
+                'instance': util.get_instance_id(),
+            }
+            _state['tixcraft_submission_rejection'] = rejection
+            await _tixcraft_mark_submission_failed(tab, rejection)
         elif is_sold_out_alert and dismiss_success:
             await _tixcraft_mark_submission_failed(tab)
 
         # Issue #188: Set cooldown timestamp instead of async sleep (event handler doesn't block main loop)
-        if is_sold_out_alert and dismiss_success:
-            interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
-            if interval > 0:
-                cooldown_until = time.time() + interval
-                _state["sold_out_cooldown_until"] = cooldown_until
-                debug.log(f"[GLOBAL ALERT] Sold out detected, setting cooldown for {interval}s")
+        if (is_sold_out_alert or quantity_rejection) and dismiss_success:
+            _tixcraft_stock_cooldown(config_dict)
 
     if not _state.get('initialized'):
         defaults = {
@@ -4042,6 +4198,20 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
             debug.log(f"[GLOBAL ALERT] Global alert handler registered")
         except Exception as handler_exc:
             debug.log(f"[GLOBAL ALERT] Failed to register alert handler: {handler_exc}")
+
+    is_tixcraft = page.hostname in ("tixcraft.com", "www.tixcraft.com")
+    if is_tixcraft and (page.path.startswith("/ticket/ticket/") or page.path.rstrip("/") == "/ticket/order"):
+        await _watch_tixcraft_order_check(tab, config_dict)
+    rejection = _state.get("tixcraft_submission_rejection")
+    if rejection and is_tixcraft and page.path.startswith(("/ticket/", "/activity/game/")):
+        await _tixcraft_mark_submission_failed(tab, rejection)
+    if (
+        is_tixcraft
+        and page.path.startswith(("/activity/detail/", "/activity/game/", "/ticket/area/"))
+        and (_state.get("tixcraft_submit_pending") or _state.get("sold_out_cooldown_until", 0) > time.time())
+    ):
+        # Preserve the unresolved submission or the configured stock-check delay.
+        return False
 
     try:
         if await _tixcraft_http_main(tab, url, config_dict, ocr):
@@ -4212,11 +4382,8 @@ async def nodriver_tixcraft_main(tab, url, config_dict, ocr, Captcha_Browser):
         # Reset captcha processed state when leaving captcha page
         _state["ticketmaster_captcha_processed_url"] = ""
 
-    if '/ticket/verify/' in url:
-        # Tixcraft verify handler (already implemented)
+    if verify_route is not None:
         _state["fail_list"] = await nodriver_tixcraft_verify(tab, config_dict, _state["fail_list"])
-    else:
-        _state["fail_list"] = []
 
     # main app, to select ticket number.
     if '/ticket/ticket/' in url:

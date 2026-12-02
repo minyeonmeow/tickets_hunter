@@ -309,7 +309,7 @@ def play_sound_while_ordering(config_dict):
     captcha_sound_filename = os.path.join(app_root, config_dict["advanced"]["play_sound"]["filename"].strip())
     util.play_mp3_async(captcha_sound_filename)
 
-def send_discord_notification(config_dict, stage, platform_name):
+def send_discord_notification(config_dict, stage, platform_name, *, keep_alive=False):
     """Send Discord webhook notification if configured.
 
     Args:
@@ -324,10 +324,10 @@ def send_discord_notification(config_dict, stage, platform_name):
         custom_message = adv.get("discord_message", "")
         util.send_discord_webhook_async(
             webhook_url, stage, platform_name,
-            verbose=verbose, custom_message=custom_message
+            verbose=verbose, custom_message=custom_message, keep_alive=keep_alive
         )
 
-def send_telegram_notification(config_dict, stage, platform_name):
+def send_telegram_notification(config_dict, stage, platform_name, *, keep_alive=False):
     """Send Telegram bot notification if configured.
 
     Args:
@@ -343,7 +343,7 @@ def send_telegram_notification(config_dict, stage, platform_name):
         custom_message = adv.get("telegram_message", "")
         util.send_telegram_message_async(
             bot_token, chat_id, stage, platform_name,
-            verbose=verbose, custom_message=custom_message
+            verbose=verbose, custom_message=custom_message, keep_alive=keep_alive
         )
     elif bot_token or chat_id:
         debug = util.create_debug_logger(config_dict)

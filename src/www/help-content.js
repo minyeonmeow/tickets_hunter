@@ -477,7 +477,7 @@ const HELP_CONTENT = {
     title: 'Telegram Bot Token',
     short: 'Telegram 通知機器人的 Token',
     detail: `
-      <p>填入 Telegram Bot 的 Token，搶票成功時程式會透過此 Bot 傳送通知。</p>
+      <p>Bot Token 決定由哪個 Bot 發通知，還需要填入 Chat ID 才能指定收件人。</p>
       <p><strong>取得 Token 步驟：</strong></p>
       <ol>
         <li>在 Telegram 搜尋 <code>@BotFather</code></li>
@@ -485,7 +485,7 @@ const HELP_CONTENT = {
         <li>依指示設定名稱，複製取得的 Token</li>
       </ol>
       <p><strong>格式：</strong><code>123456789:ABCdefGHI-jklMNO...</code></p>
-      <p class="text-muted small mb-0">留空則不啟用 Telegram 通知。</p>`,
+      <p class="text-muted small mb-0">請只將 Token 貼到本機設定頁。</p>`,
     link: 'https://github.com/bouob/tickets_hunter/blob/main/guide/settings-guide.md#telegram-bot-通知'
   },
 
@@ -493,12 +493,10 @@ const HELP_CONTENT = {
     title: 'Telegram Chat ID',
     short: '接收通知的 Telegram 聊天室 ID，多個用逗號分隔',
     detail: `
-      <p>填入要接收通知的 Telegram Chat ID。</p>
-      <p><strong>取得 Chat ID：</strong></p>
       <ol>
-        <li>對您建立的 Bot 傳送任意訊息</li>
-        <li>在瀏覽器開啟：<code>https://api.telegram.org/bot{TOKEN}/getUpdates</code></li>
-        <li>從 JSON 回應中找 <code>chat.id</code> 的數值</li>
+        <li>在 Telegram 對自己的 Bot 按「開始」或傳送一則新訊息。Bot 沒有回覆是正常的。</li>
+        <li>回設定頁按「取得 Chat ID」。若有多個聊天室，請選擇要收通知的那一個。</li>
+        <li>按「測試」，收到 Telegram 訊息後儲存設定。</li>
       </ol>
       <p><strong>多人通知：</strong>用逗號分隔多個 ID，例如：<code>123456789, 987654321</code></p>`,
     link: 'https://github.com/bouob/tickets_hunter/blob/main/guide/settings-guide.md#telegram-bot-通知'
@@ -1351,12 +1349,10 @@ const HELP_CONTENT_EN_META = {
     title: 'Telegram chat ID',
     short: 'Telegram chat IDs that receive notifications. Separate multiple IDs with commas.',
     detailHtml: `
-      <p>Enter the Telegram chat ID that should receive notifications.</p>
-      <p><strong>How to get the chat ID:</strong></p>
       <ol>
-        <li>Send any message to the bot you created.</li>
-        <li>Open <code>https://api.telegram.org/bot{TOKEN}/getUpdates</code> in your browser.</li>
-        <li>Find the value of <code>chat.id</code> in the JSON response.</li>
+        <li>Start a chat with your own bot in Telegram or send it a new message. It does not need to reply.</li>
+        <li>In settings, click Find chat ID. If more than one chat appears, choose the notification recipient.</li>
+        <li>Click Test. Save after receiving the Telegram message.</li>
       </ol>
       <p><strong>Multiple recipients:</strong> Separate multiple IDs with commas, for example: <code>123456789, 987654321</code></p>`,
   },

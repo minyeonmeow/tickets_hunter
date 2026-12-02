@@ -23,6 +23,8 @@ import requests
 import util
 import standard_time
 from runtime_manager import WorkerManager, supports_warm_worker
+from telegram_commands import run_telegram_commands
+from tixcraft_urls import get_tixcraft_restart_activity_url
 
 from typing import (
     Dict,
@@ -63,6 +65,7 @@ CONST_HEARTBEAT_ALIVE_SEC = 30
 CONST_SETTINGS_STARTED_AT = time.time()
 
 CONST_SERVER_PORT = 16888
+GLOBAL_SERVER_SHUTDOWN = False
 
 # Multi-instance profiles: each profile is a full settings.json copy
 # stored under profiles/<name>.json; "default" maps to settings.json.
@@ -302,6 +305,7 @@ def get_default_config():
     config_dict["advanced"]["telegram_bot_token"] = ""
     config_dict["advanced"]["telegram_chat_id"] = ""
     config_dict["advanced"]["telegram_message"] = ""
+    config_dict["advanced"]["telegram_restart_enabled"] = False
 
     # Keyword priority fallback (Feature 003)
     config_dict["date_auto_fallback"] = False  # default: strict mode (avoid unwanted purchases)
@@ -351,7 +355,7 @@ def get_instance_status(profile_name, manager=None):
     elif stopped:
         state = "stopping" if alive else "stopped"
     elif not alive:
-        state = "stopped" if record.get("state") == "stopped" else "idle"
+        state = record["state"] if record.get("state") in ("stopped", "waiting_manual", "checkout_detached") else "idle"
         if record.get("state") == "starting" and time.time() - record.get("updated_at", 0) < 20:
             state = "starting"
     elif record.get("state") == "stopped":
@@ -372,7 +376,7 @@ def get_instance_status(profile_name, manager=None):
         "error": record.get("message", "") if state == "error" else "",
         "error_id": record.get("event_id", "") if state == "error" else "",
         "notify_error": state == "error" and record.get("updated_at", 0) >= CONST_SETTINGS_STARTED_AT,
-        "detail": record.get("message", "") if state in ("running", "starting", "waiting_manual") else "",
+        "detail": record.get("message", "") if state in ("running", "starting", "waiting_manual", "checkout_detached") else "",
         "last_url": read_last_url_from_file(profile_name),
     }
     worker = manager.get(profile_name) if manager else None
@@ -668,6 +672,8 @@ def request_settings_shutdown(app=None):
     global GLOBAL_SERVER_SHUTDOWN
     stop_all_bots()
     GLOBAL_SERVER_SHUTDOWN = True
+    if app:
+        cancel_telegram_restart(app, CONST_DEFAULT_PROFILE)
     manager = getattr(app, 'workers', None) if app else globals().get('GLOBAL_WORKER_MANAGER')
     if manager:
         threading.Thread(target=manager.close, daemon=True).start()
@@ -809,6 +815,7 @@ class StopHandler(tornado.web.RequestHandler):
         self.write({"stop": True})
 
 async def disconnect_worker(handler, profile):
+    cancel_telegram_restart(handler.application, profile)
     worker = handler.application.workers.get(profile)
     if worker:
         try:
@@ -853,6 +860,7 @@ class ForceStopHandler(tornado.web.RequestHandler):
             self.set_status(400)
             self.write({"error": "invalid profile name"})
             return
+        cancel_telegram_restart(self.application, profile)
         for filename in (util.CONST_BROWSER_DISCONNECT_FILE, CONST_MAXBOT_INT28_QUIT_FILE):
             path = get_instance_state_filepath(profile, filename)
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -947,6 +955,74 @@ class RunHandler(tornado.web.RequestHandler):
             self.write({"run": False, "error": str(exc)})
             return
         self.write({"run": True, "profile": instance})
+
+def cancel_telegram_restart(app, profile):
+    cancelled = getattr(app, 'telegram_restart_cancel', None)
+    if (profile or CONST_DEFAULT_PROFILE) == CONST_DEFAULT_PROFILE and cancelled:
+        cancelled.set()
+
+
+async def wait_for_telegram_restart(worker, run_id, status_path, previous_status_id, cancelled):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        snapshot = worker.snapshot()
+        if cancelled.is_set() or snapshot['run_id'] != run_id:
+            return "已取消 Telegram 重新開始。"
+        record = util.read_instance_status(status_path)
+        if record.get('event_id') != previous_status_id:
+            state = record.get('state')
+            if state == 'running' and snapshot['worker_busy']:
+                return "已返回拓元活動頁，已重新開始。"
+            if state in ('error', 'waiting_manual', 'checkout_detached'):
+                return record.get('message') or "請查看原購票分頁與設定頁狀態。"
+        if not snapshot['worker_busy']:
+            return "重新開始的任務已停止，請查看設定頁。"
+        await asyncio.sleep(.25)
+    return "已送出重新開始指令，請在設定頁查看連線與活動頁載入狀態。"
+
+
+async def restart_default_tixcraft(app):
+    instance = CONST_DEFAULT_PROFILE
+    if instance in app.launching_instances:
+        return "預設實例正在連接 Chrome，請稍候再試。"
+    app.launching_instances.add(instance)
+    cancelled = app.telegram_restart_cancel = asyncio.Event()
+    try:
+        config_path, config = load_json(instance)
+        activity_url = get_tixcraft_restart_activity_url(config.get('homepage'))
+        if not activity_url or not supports_warm_worker(config):
+            return "請在預設實例設定拓元活動頁，並用原始碼版連接既有 Chrome、啟用拓元常駐模式。"
+        advanced = config['advanced']
+        if advanced.get('telegram_restart_enabled') is not True:
+            return "Telegram 重新開始已關閉。"
+        port = advanced.get('browser_port', 19327)
+        if not await asyncio.to_thread(util.is_browser_debug_port, port):
+            return "無法連接 Chrome。請先開啟購票用 Chrome，並確認連線 Port。"
+        if cancelled.is_set() or load_json(instance)[1] != config:
+            return "重新開始已取消，請確認設定後再傳送 /restart。"
+
+        worker = app.workers.get(instance)
+        if worker and worker.snapshot()['worker_busy']:
+            # Preserve pending submissions and the browser's explicit disconnect generation.
+            await asyncio.to_thread(worker.request, 'stop')
+        util.check_bot_start_locks(instance, port)
+        worker = await asyncio.to_thread(app.workers.prepare, instance)
+        if cancelled.is_set() or load_json(instance)[1] != config:
+            return "重新開始已取消，請確認設定後再傳送 /restart。"
+
+        status_path = get_instance_state_filepath(instance, util.CONST_INSTANCE_STATUS_FILE)
+        status_id = util.read_instance_status(status_path).get('event_id')
+        reply = await asyncio.to_thread(worker.request, 'start', config_path=config_path,
+                                        restart_activity_url=activity_url)
+        return await wait_for_telegram_restart(worker, reply['run_id'], status_path, status_id, cancelled)
+    except ValueError as exc:
+        return str(exc)
+    except OSError:
+        return "無法完成斷開或重新開始，請查看設定頁的實例狀態。"
+    finally:
+        app.telegram_restart_cancel = None
+        app.launching_instances.discard(instance)
+
 
 class LoadJsonHandler(tornado.web.RequestHandler):
     def get(self):
@@ -1196,6 +1272,49 @@ class TestDiscordWebhookHandler(tornado.web.RequestHandler):
             debug.log("[Discord Webhook] Test failed: %s" % str(exc))
             self.write({"success": False, "message": str(exc)})
 
+class TelegramChatsHandler(tornado.web.RequestHandler):
+    async def post(self):
+        try:
+            token = json.loads(self.request.body).get("bot_token", "").strip()
+        except (ValueError, AttributeError):
+            token = ""
+        if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
+            self.write({"error": "invalid_token"})
+            return
+
+        try:
+            response = await asyncio.to_thread(
+                requests.get, f"https://api.telegram.org/bot{token}/getUpdates",
+                timeout=5, allow_redirects=False,
+            )
+            result = response.json()
+        except (requests.RequestException, ValueError):
+            self.write({"error": "unavailable"})
+            return
+        if response.status_code == 409:
+            self.write({"error": "conflict"})
+            return
+        if response.status_code in (401, 404):
+            self.write({"error": "invalid_token"})
+            return
+        updates = result.get("result") if isinstance(result, dict) and result.get("ok") is True else None
+        if not isinstance(updates, list):
+            self.write({"error": "unavailable"})
+            return
+
+        chats = {}
+        for update in reversed(updates):
+            if not isinstance(update, dict):
+                continue
+            message = update.get("message") or update.get("channel_post")
+            chat = message.get("chat") if isinstance(message, dict) else None
+            if isinstance(chat, dict) and type(chat.get("id")) is int:
+                chat_type = chat.get("type")
+                if chat_type in ("private", "group", "supergroup", "channel"):
+                    chats.setdefault(chat["id"], {"id": str(chat["id"]), "type": chat_type})
+        self.write({"chats": list(chats.values())})
+
+
 class TestTelegramHandler(tornado.web.RequestHandler):
     def post(self):
         try:
@@ -1369,6 +1488,7 @@ def create_application(ocr=None):
 
         ("/test_discord_webhook", TestDiscordWebhookHandler),
         ("/test_telegram", TestTelegramHandler),
+        ("/telegram_chats", TelegramChatsHandler),
         ("/ocr", OcrHandler),
         ("/query", QueryHandler),
         ("/question", QuestionHandler),
@@ -1379,6 +1499,8 @@ def create_application(ocr=None):
     app.ui_connections = set()
     app.ui_shutdown_handle = None
     app.workers = WorkerManager(util.get_app_root())
+    app.launching_instances = set()
+    app.telegram_restart_cancel = None
     app.warm_enabled = False
 
     return app
@@ -1395,7 +1517,6 @@ async def main_server():
 
     app = create_application(ocr)
     global GLOBAL_WORKER_MANAGER
-    GLOBAL_WORKER_MANAGER = app.workers
     app.warm_enabled = True
 
     # Get server_port from config, fallback to default (Issue #156)
@@ -1408,14 +1529,21 @@ async def main_server():
         server_port = CONST_SERVER_PORT
 
     app.listen(server_port)
+    GLOBAL_WORKER_MANAGER = app.workers
+    stop_all_bots()
+    threading.Thread(target=settgins_gui_timer, daemon=True).start()
     print("server running on port:", server_port)
 
     open_settings_page(server_port)
     if supports_warm_worker(config_dict):
         app.workers.prepare(CONST_DEFAULT_PROFILE, config_filepath)
+    telegram_task = asyncio.create_task(run_telegram_commands(
+        lambda: util.load_json_file(config_filepath), lambda: restart_default_tixcraft(app)))
     try:
         await asyncio.Event().wait()
     finally:
+        telegram_task.cancel()
+        await asyncio.gather(telegram_task, return_exceptions=True)
         await asyncio.to_thread(app.workers.close)
 
 
@@ -1447,15 +1575,36 @@ def get_server_port():
         server_port = CONST_SERVER_PORT
     return server_port
 
+def reuse_settings_server(server_port):
+    """Reuse the listener only if it responds as the local settings service."""
+    if not util.is_connectable(server_port, "127.0.0.1"):
+        return False
+
+    version = None
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(f"http://127.0.0.1:{server_port}/version", timeout=(0.5, 1),
+                                   allow_redirects=False)
+            if response.status_code == 200:
+                payload = response.json()
+                if isinstance(payload, dict):
+                    version = payload.get("version")
+    except (requests.RequestException, ValueError):
+        pass
+
+    if not isinstance(version, str) or not version.startswith("TicketsHunter ("):
+        raise RuntimeError(f"設定網頁 Port {server_port} 已被占用，但 Tickets Hunter 設定服務未正常回應。"
+                           "請關閉原設定程式，或改用其他設定網頁 Port 後再啟動。")
+    open_settings_page(server_port)
+    return True
+
+
 def web_server():
     server_port = get_server_port()
-    is_port_binded = util.is_connectable(server_port)
-    #print("is_port_binded:", is_port_binded)
-    if not is_port_binded:
+    if not reuse_settings_server(server_port):
         asyncio.run(main_server())
-    else:
-        print("port:", server_port, " is in used.")
-        open_settings_page(server_port)
+
 
 def settgins_gui_timer():
     while True:
@@ -1496,28 +1645,35 @@ def apply_startup_ports():
 
 if __name__ == "__main__":
     apply_startup_ports()
-    startup_port = get_server_port()
-    if util.is_connectable(startup_port):
-        open_settings_page(startup_port)
-        sys.exit(0)
-    global GLOBAL_SERVER_SHUTDOWN
-    GLOBAL_SERVER_SHUTDOWN = False
-    
-    stop_all_bots()
-    threading.Thread(target=settgins_gui_timer, daemon=True).start()
-    threading.Thread(target=web_server, daemon=True).start()
-    
-    # Keep pause/stop flags intact: clearing them could resume an old bot.
+    try:
+        if reuse_settings_server(get_server_port()):
+            sys.exit(0)
+    except RuntimeError as exc:
+        sys.exit(str(exc))
+
+    server_errors = []
+
+    def run_web_server():
+        try:
+            web_server()
+        except Exception as exc:
+            server_errors.append(exc)
+
+    server_thread = threading.Thread(target=run_web_server, daemon=True)
+    server_thread.start()
 
     print("To exit web server press Ctrl + C.")
     try:
-        while not GLOBAL_SERVER_SHUTDOWN:
+        while not GLOBAL_SERVER_SHUTDOWN and server_thread.is_alive():
             time.sleep(0.4)
     except KeyboardInterrupt:
         pass
     finally:
-        stop_all_bots()
+        GLOBAL_SERVER_SHUTDOWN = True
         manager = globals().get('GLOBAL_WORKER_MANAGER')
         if manager:
+            stop_all_bots()
             manager.close()
+    if server_errors:
+        sys.exit(str(server_errors[0]))
     print("Bye bye, see you next time.")

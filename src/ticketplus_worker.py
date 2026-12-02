@@ -150,7 +150,7 @@ class Runtime:
             self.util.create_debug_logger(enabled=True).log(
                 '[OCR CACHE] 預載未完成（%s），請確認 OCR 設定；開始時會重新檢查。' % type(exc).__name__)
 
-    async def run(self, config_path, run_id, port, tixcraft=False):
+    async def run(self, config_path, run_id, port, tixcraft=False, restart_activity_url=None):
         original_print = builtins.print
         self.runner.reset_url_error_state()
         self.runner._BOOT_STARTED = time.monotonic()
@@ -161,7 +161,9 @@ class Runtime:
         names = ('headless', 'homepage', 'ticket_number', 'browser', 'proxy_server',
                  'window_size', 'date_auto_select_mode', 'date_keyword', 'area_auto_select_mode', 'area_keyword',
                  'mcp_debug', 'mcp_connect')
-        args = SimpleNamespace(**{key: None for key in names}, input=config_path, instance=self.instance)
+        args = SimpleNamespace(**{key: None for key in names}, input=config_path, instance=self.instance,
+                               return_to_activity=restart_activity_url is not None,
+                               restart_activity_url=restart_activity_url)
         try:
             if tixcraft:
                 config = self.util.load_json_file(config_path)
@@ -234,9 +236,14 @@ class Runtime:
                 raise ValueError('此常駐程序目前支援 TicketPlus 與拓元。')
             if config.get('advanced', {}).get('browser_connection_mode', 'attach') != 'attach':
                 raise ValueError('常駐模式需要連接既有 Chrome。')
+            tixcraft = self.is_tixcraft(config)
+            restart_activity_url = message.get('restart_activity_url')
+            if restart_activity_url is not None and not tixcraft:
+                raise ValueError('目前只支援從拓元活動頁重新開始。')
             self.prepare_library(config)
             self.run_id = message['run_id']
-            self.job = asyncio.create_task(self.run(path, self.run_id, config.get('advanced', {}).get('browser_port', 19327), self.is_tixcraft(config)))
+            port = config.get('advanced', {}).get('browser_port', 19327)
+            self.job = asyncio.create_task(self.run(path, self.run_id, port, tixcraft, restart_activity_url))
         elif command == 'prepare':
             if not active:
                 config = self.util.load_json_file(message['config_path'])
@@ -251,7 +258,7 @@ class Runtime:
                         self.util.write_instance_status('paused', '已暫停，Chrome 尚未接手。')
                 else:
                     self.util.force_remove_file(self.util.get_instance_state_path(self.runner.CONST_MAXBOT_INT28_FILE))
-        elif command in ('disconnect', 'shutdown'):
+        elif command in ('stop', 'disconnect', 'shutdown'):
             await self.stop(reset=command == 'disconnect')
         else:
             raise ValueError('unknown command')

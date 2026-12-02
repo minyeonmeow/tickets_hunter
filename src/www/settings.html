@@ -629,8 +629,23 @@
           <div class="col-sm-10 col-lg-8 col-xl-6">
             <div class="input-group">
               <input class="form-control" id="telegram_chat_id" type="text" value="" placeholder="123456789, 987654321" />
+              <button class="btn btn-outline-primary" type="button" id="btn_telegram_chats">取得 Chat ID</button>
               <button class="btn btn-outline-secondary" type="button" id="btn_test_telegram">測試</button>
             </div>
+            <select class="form-select mt-2" id="telegram_chat_choices" aria-label="選擇接收通知的聊天室" hidden></select>
+            <small class="form-text" id="telegram_chat_help">先在 Telegram 對自己的 Bot 按「開始」，再按「取得 Chat ID」。Bot 沒有回覆是正常的。</small>
+            <div class="form-text" id="telegram_chat_status" role="status"></div>
+          </div>
+        </div>
+
+        <div class="row mb-3">
+          <label class="col-sm-2 col-form-label" id="telegram_restart_label" for="telegram_restart_enabled">Telegram 重新開始</label>
+          <div class="col-sm-10 col-lg-8 col-xl-6">
+            <div class="form-check form-switch">
+              <input class="form-check-input" type="checkbox" id="telegram_restart_enabled" aria-labelledby="telegram_restart_label" aria-describedby="telegram_restart_help" disabled>
+              <label class="form-check-label" for="telegram_restart_enabled">啟用</label>
+            </div>
+            <small class="form-text text-muted" id="telegram_restart_help">僅限預設實例的拓元活動。儲存單一私人 Chat ID 後，可在與 Bot 的私訊中傳送 /restart，從原 Chrome 分頁的活動頁重新開始。</small>
           </div>
         </div>
 

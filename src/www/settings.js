@@ -199,6 +199,10 @@ const discord_webhook_url = document.querySelector('#discord_webhook_url');
 const notification_message = document.querySelector('#notification_message');
 const telegram_bot_token = document.querySelector('#telegram_bot_token');
 const telegram_chat_id = document.querySelector('#telegram_chat_id');
+const telegramRestartEnabled = document.querySelector('#telegram_restart_enabled');
+const telegramChatChoices = document.querySelector('#telegram_chat_choices');
+const telegramChatStatus = document.querySelector('#telegram_chat_status');
+const telegramFindButton = document.querySelector('#btn_telegram_chats');
 
 const auto_press_next_step_button = document.querySelector('#auto_press_next_step_button');
 const max_dwell_time = document.querySelector('#max_dwell_time');
@@ -704,6 +708,7 @@ Keywords separated by spaces inside one group must all appear in the option.</p>
 function renderAdvancedTabTranslations() {
     setSwitchLabelForInput('play_ticket_sound');
     setSwitchLabelForInput('play_order_sound');
+    setSwitchLabelForInput('telegram_restart_enabled');
     setSwitchLabelForInput('disable_adjacent_seat');
     setSwitchLabelForInput('hide_some_image');
     setSwitchLabelForInput('block_facebook_network');
@@ -720,6 +725,7 @@ function renderAdvancedTabTranslations() {
     setRowLabelForField('discord_webhook_url', fieldLabel('Discord webhook URL', 'discord_webhook_url'));
     setRowLabelForField('telegram_bot_token', fieldLabel('Telegram bot token', 'telegram_bot_token'));
     setRowLabelForField('telegram_chat_id', fieldLabel('Telegram chat ID', 'telegram_chat_id'));
+    setRowLabelForField('telegram_restart_enabled', 'Telegram restart command');
     setRowLabelForField('notification_message', 'Notification message');
     setRowLabelForField('auto_reload_page_interval', fieldLabel('Auto reload interval (sec)', 'auto_reload_page_interval'));
     setRowLabelForField('tixcraft_soft_block_delay', fieldLabel('TixCraft soft-block delay (sec)', 'tixcraft_soft_block_delay'));
@@ -745,6 +751,10 @@ function renderAdvancedTabTranslations() {
 
     applyOrRestore('#btn_test_discord_webhook', 'textContent', 'Test');
     applyOrRestore('#btn_test_telegram', 'textContent', 'Test');
+    applyOrRestore('#btn_telegram_chats', 'textContent', 'Find chat ID');
+    applyOrRestore('#telegram_chat_choices', 'aria-label', 'Choose a chat to receive notifications');
+    applyOrRestore('#telegram_chat_help', 'textContent', 'Start a chat with your own bot in Telegram, then click Find chat ID. The bot does not need to reply.');
+    applyOrRestore('#telegram_restart_help', 'textContent', 'Available for the default TixCraft instance. Save a single private chat ID, then send /restart to the bot in that chat to restart from the event page in the existing Chrome tab.');
     applyOrRestore('#notification_message', 'placeholder', 'Leave empty to use the default English notification');
     applyOrRestore('#discord_webhook_url', 'placeholder', 'https://discord.com/api/webhooks/...');
     applyOrRestore('#telegram_bot_token', 'placeholder', '123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11');
@@ -994,6 +1004,16 @@ function uiText(key, extra = '') {
         'status_running': { 'zh-TW': '已啟動', en: 'Running' },
         'discord_empty': { 'zh-TW': '請先輸入 Discord Webhook URL。', en: 'Please enter the Discord webhook URL first.' },
         'telegram_empty': { 'zh-TW': '請先輸入 Telegram Bot Token 與 Chat ID。', en: 'Please enter both the Telegram bot token and chat ID first.' },
+        'telegram_restart_invalid_credentials': { 'zh-TW': 'Telegram 重新開始需要有效的 Bot Token 與單一私人 Chat ID（正整數）。', en: 'Telegram restart requires a valid bot token and one private chat ID entered as a positive integer.' },
+        'telegram_find_invalid_token': { 'zh-TW': '請確認 Bot Token 是從 BotFather 複製的完整 Token。', en: 'Check that you copied the full bot token from BotFather.' },
+        'telegram_find_conflict': { 'zh-TW': '這個 Bot 可能已設定 Webhook，或有其他程式正在讀取訊息。請手動填入 Chat ID，或使用專用的通知 Bot。', en: 'This bot may have a webhook or another service reading its messages. Enter the chat ID manually or use a dedicated notification bot.' },
+        'telegram_find_unavailable': { 'zh-TW': '目前無法從 Telegram 取得 Chat ID，請稍後重試。', en: 'Could not retrieve chat IDs from Telegram. Try again shortly.' },
+        'telegram_find_empty': { 'zh-TW': '找不到聊天室。請在 Telegram 對自己的 Bot 傳送一則新訊息，再按一次「取得 Chat ID」。', en: 'No chats found. Send your bot a new message in Telegram, then click Find chat ID again.' },
+        'telegram_find_choose': { 'zh-TW': '請選擇接收通知的聊天室', en: 'Choose a chat to receive notifications' },
+        'telegram_find_ready': { 'zh-TW': '已填入 Chat ID。請按「測試」，收到通知後再儲存。', en: 'Chat ID filled in. Click Test and save after receiving the message.' },
+        'telegram_chat_private': { 'zh-TW': '私人聊天', en: 'Private chat' },
+        'telegram_chat_group': { 'zh-TW': '群組', en: 'Group' },
+        'telegram_chat_channel': { 'zh-TW': '頻道', en: 'Channel' },
         'test_failed': { 'zh-TW': `測試失敗：${extra}`, en: `Test failed: ${extra}` },
         'copy_failed': { 'zh-TW': `無法自動複製問題。請手動複製：\n\n${extra}`, en: `Unable to copy automatically. Please copy this manually:\n\n${extra}` },
         'copied_notice': { 'zh-TW': `問題已複製！請貼上到 ${extra}`, en: `Prompt copied. Paste it into ${extra}` },
@@ -1416,6 +1436,9 @@ function load_settins_to_form(settings)
         notification_message.value = settings.advanced.discord_message || settings.advanced.telegram_message || '';
         telegram_bot_token.value = settings.advanced.telegram_bot_token || '';
         telegram_chat_id.value = settings.advanced.telegram_chat_id || '';
+        telegramRestartEnabled.disabled = current_profile !== 'default';
+        telegramRestartEnabled.checked = !telegramRestartEnabled.disabled && settings.advanced.telegram_restart_enabled === true;
+        resetTelegramChatLookup();
 
         auto_press_next_step_button.checked = settings.kktix.auto_press_next_step_button;
         max_dwell_time.value = settings.kktix.max_dwell_time;
@@ -1693,6 +1716,12 @@ function maxbot_shutdown_api()
 
 function save_changes_to_dict(silent_flag)
 {
+    const enableTelegramRestart = current_profile === 'default' && telegramRestartEnabled.checked;
+    if (enableTelegramRestart && (!/^[0-9]+:[A-Za-z0-9_-]+$/.test(telegram_bot_token.value.trim()) ||
+            !/^[1-9][0-9]{0,15}$/.test(telegram_chat_id.value.trim()))) {
+        message(uiText('telegram_restart_invalid_credentials'));
+        return false;
+    }
     const retryEnabled = document.getElementById('ticketplus_enqueue_retry_experiment').checked;
     const retryInterval = Number(document.getElementById('ticketplus_enqueue_retry_interval').value);
     const validRetryInterval = Number.isFinite(retryInterval) && retryInterval > 0;
@@ -1760,6 +1789,7 @@ function save_changes_to_dict(silent_flag)
             settings.advanced.discord_message = notification_message.value;
             settings.advanced.telegram_bot_token = telegram_bot_token.value;
             settings.advanced.telegram_chat_id = telegram_chat_id.value;
+            settings.advanced.telegram_restart_enabled = enableTelegramRestart;
             settings.advanced.telegram_message = notification_message.value;
 
             settings.kktix.auto_press_next_step_button = auto_press_next_step_button.checked;
@@ -2066,7 +2096,16 @@ function check_unsaved_fields()
             }
         }
 
+        telegramRestartEnabled.classList.toggle('is-invalid', !telegramRestartEnabled.disabled &&
+            telegramRestartEnabled.checked !== (settings.advanced.telegram_restart_enabled === true));
+
     }
+}
+
+function canDisconnectInstance(instance) {
+    // An unresolved submission may remain in the browser after its worker exits.
+    // Disconnect records the user's reset request even without a live connection.
+    return instance.alive || instance.worker_busy || ['error', 'waiting_manual'].includes(instance.state);
 }
 
 function maxbot_status_api()
@@ -2096,11 +2135,15 @@ function maxbot_status_api()
         }
         // Errors can hide a still-running instance after another launch fails.
         // Keep recovery available so its stop/disconnect flags can be delivered.
-        $("#disconnect_btn").prop("disabled", data.alive === false && !data.worker_busy && data.state !== 'error');
+        const waitingForReview = data.state === 'waiting_manual';
+        $("#disconnect_btn")
+            .prop("disabled", !canDisconnectInstance(data))
+            .toggleClass("btn-warning", waitingForReview)
+            .toggleClass("btn-outline-secondary", !waitingForReview);
         if (data.state) {
             status_text = instanceStateLabel(data.state);
             status_class = "badge text-bg-" + (data.state === 'running' ? 'success' : data.state === 'error' ? 'danger' : 'secondary');
-            if (['starting', 'stopping', 'error', 'stopped', 'idle', 'waiting_manual'].includes(data.state)) {
+            if (['starting', 'stopping', 'error', 'stopped', 'idle', 'waiting_manual', 'checkout_detached'].includes(data.state)) {
                 $("#pause_btn, #resume_btn").addClass("disappear");
             }
             notifyInstanceError(data);
@@ -2178,8 +2221,10 @@ function render_instances(rows) {
             ? $('<button type="button" class="btn btn-sm btn-outline-success"></button>').text(uiText('btn_resume')).on('click', function(){ instance_resume(it.id); })
             : $('<button type="button" class="btn btn-sm btn-outline-danger"></button>').text(uiText('btn_pause')).on('click', function(){ instance_pause(it.id); });
         if (it.alive && !['stopping', 'error', 'waiting_manual'].includes(state)) action_td.append(action_btn);
-        if (it.alive || it.worker_busy || state === 'error') {
-            const stop_btn = $('<button type="button" class="btn btn-sm btn-outline-secondary ms-1"></button>').text(uiText('disconnect')).on('click', function(){ instance_disconnect(it.id); });
+        if (canDisconnectInstance(it)) {
+            const disconnectStyle = state === 'waiting_manual' ? 'btn-warning' : 'btn-outline-secondary';
+            const stop_btn = $('<button type="button" class="btn btn-sm ms-1"></button>')
+                .addClass(disconnectStyle).text(uiText('disconnect')).on('click', function(){ instance_disconnect(it.id); });
             action_td.append(stop_btn);
         }
         action_td.append($('<button type="button" class="btn btn-sm btn-outline-danger ms-1"></button>')
@@ -2300,6 +2345,60 @@ document.querySelector('#btn_test_discord_webhook').addEventListener('click', fu
             btn.className = 'btn btn-outline-secondary';
         }, 3000);
     });
+});
+
+function resetTelegramChatLookup() {
+    telegramChatChoices.hidden = true;
+    telegramChatChoices.replaceChildren();
+    telegramChatStatus.textContent = '';
+}
+
+telegram_bot_token.addEventListener('input', resetTelegramChatLookup);
+telegramChatChoices.addEventListener('change', () => {
+    if (!telegramChatChoices.value) return;
+    telegram_chat_id.value = telegramChatChoices.value;
+    telegramChatStatus.textContent = uiText('telegram_find_ready');
+});
+
+telegramFindButton.addEventListener('click', async () => {
+    const token = telegram_bot_token.value.trim();
+    const profile = current_profile;
+    resetTelegramChatLookup();
+    if (!token) {
+        telegramChatStatus.textContent = uiText('telegram_find_invalid_token');
+        return;
+    }
+    const sameContext = () => current_profile === profile && telegram_bot_token.value.trim() === token;
+    telegramFindButton.disabled = true;
+    try {
+        const data = await $.ajax({
+            url: '/telegram_chats',
+            type: 'POST',
+            contentType: 'application/json',
+            data: JSON.stringify({ bot_token: token }),
+            dataType: 'json'
+        });
+        if (!sameContext()) return;
+        if (data.error) {
+            telegramChatStatus.textContent = uiText('telegram_find_' + data.error);
+        } else if (!data.chats.length) {
+            telegramChatStatus.textContent = uiText('telegram_find_empty');
+        } else if (data.chats.length === 1 && !telegram_chat_id.value.trim()) {
+            telegram_chat_id.value = data.chats[0].id;
+            telegramChatStatus.textContent = uiText('telegram_find_ready');
+        } else {
+            telegramChatChoices.add(new Option(uiText('telegram_find_choose'), ''));
+            for (const chat of data.chats) {
+                const type = chat.type === 'supergroup' ? 'group' : chat.type;
+                telegramChatChoices.add(new Option(uiText('telegram_chat_' + type) + ' ' + chat.id, chat.id));
+            }
+            telegramChatChoices.hidden = false;
+        }
+    } catch {
+        if (sameContext()) telegramChatStatus.textContent = uiText('telegram_find_unavailable');
+    } finally {
+        telegramFindButton.disabled = false;
+    }
 });
 
 document.querySelector('#btn_test_telegram').addEventListener('click', function() {
@@ -2818,6 +2917,7 @@ function instanceStateLabel(state) {
         idle: ['未啟動', 'Not running'], starting: ['連接中', 'Connecting'],
         running: ['執行中', 'Running'], paused: ['已暫停', 'Paused'],
         waiting_manual: ['等待手動處理', 'Waiting for you'],
+        checkout_detached: ['已斷開，等待手動結帳', 'Disconnected for checkout'],
         stopping: ['停止中', 'Stopping'], stopped: ['已停止', 'Stopped'], error: ['錯誤', 'Error']
     };
     return (labels[state] || labels.idle)[currentLanguage === 'en' ? 1 : 0];

@@ -157,6 +157,31 @@ def check_result(value, base):
     return None
 
 
+def is_order_stock_rejection(value, ticket_url):
+    """Recognize the native queue's confirmed stock rejection without running scripts."""
+    if not isinstance(value, dict) or value.get('waiting') is not False or type(value.get('time')) is not int or value['time'] != 0:
+        return False
+    message = value.get('message')
+    if not isinstance(message, str) or len(message) > 4096:
+        return False
+    match = re.fullmatch(
+        r'''\s*<script>\s*alert\(\s*["']您的選購條件已無足夠數量\s*\[#E000[23]\]["']\s*\)\s*;'''
+        r'''\s*window\.location\.replace\(\s*["']([^"']+)["']\s*\)\s*;\s*</script>\s*''',
+        message,
+        re.I,
+    )
+    if not match:
+        return False
+    ticket = urlsplit(ticket_url)
+    parts = ticket.path.strip('/').split('/')
+    if len(parts) < 4 or parts[:2] != ['ticket', 'ticket']:
+        return False
+    target = urlsplit(urljoin(ticket_url, match[1]))
+    return (target.scheme == ticket.scheme and target.netloc == ticket.netloc
+            and target.path.rstrip('/') == f'/ticket/area/{parts[2]}/{parts[3]}'
+            and not target.query and not target.fragment)
+
+
 async def page_identity(tab):
     frame = (await tab.send(cdp.page.get_frame_tree())).frame
     fragment = getattr(frame, 'url_fragment', None) or ''
