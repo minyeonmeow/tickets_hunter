@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import os
 import random
 import re
 import time
@@ -46,7 +47,6 @@ __all__ = [
     "nodriver_ticketplus_check_next_button",
     "nodriver_ticketplus_order_exclusive_code",
     "nodriver_ticketplus_main",
-    "nodriver_ticketplus_retry_reset",
 ]
 
 _state = {}
@@ -538,7 +538,7 @@ function context() {
 '''
 
 
-CONST_TICKETPLUS_DIRECT_SELECT_JS = r'''(async (keyword, amount, mode, excludes, expected, allowChanges) => {
+CONST_TICKETPLUS_DIRECT_SELECT_JS = r'''(async (keywords, amount, mode, excludes, expected, allowChanges, previous) => {
     CONTEXT
     const ctx=context();if(!ctx)return {state:'unsupported'};
     const {order,view,documentId}=ctx;
@@ -547,10 +547,9 @@ CONST_TICKETPLUS_DIRECT_SELECT_JS = r'''(async (keyword, amount, mode, excludes,
     if(Number(view.session?.orderLimit)>0&&amount>Number(view.session.orderLimit))return {state:'no_match'};
     if(!order.isReady||order.isPending||window.isEnquene||view.loadingData)return {state:'busy'};
     const label=a=>`${a.name||a.ticketAreaName||''} NT.${Number(a.price||0).toLocaleString('en-US')}`;
-    const words=keyword.trim().split(/\s+/).filter(Boolean);
+    const wordsOf=keyword=>keyword.trim().split(/\s+/).filter(Boolean);
+    const matches=(text,words)=>words.every(w=>text.includes(w));
     const excluded=text=>excludes.some(k=>k&&text.includes(k));
-    const allowed=a=>a.status==='onsale'&&!a.hidden&&Number(a.count)>=amount&&
-        words.every(w=>label(a).includes(w))&&!excluded(label(a));
     const chosen=view.tickets.filter(t=>Number(t.count)>0);
     const areaFor=t=>view.seatAreas.find(a=>a.ticketAreaId===t.ticketAreaId);
     const verified=t=>order.selectedTickets.length===1&&order.selectedTickets[0].productId===t.productId&&
@@ -558,19 +557,35 @@ CONST_TICKETPLUS_DIRECT_SELECT_JS = r'''(async (keyword, amount, mode, excludes,
         Number(view.totalTicket)===amount;
     if(chosen.length){
         const ticket=chosen[0],area=areaFor(ticket);
-        if(chosen.length===1&&Number(ticket.count)===amount&&area&&words.every(w=>label(area).includes(w))&&
-           !excluded(label(area))&&verified(ticket))return {state:'selected',documentId,name:label(area)};
+        if(chosen.length!==1||Number(ticket.count)!==amount||!area||!verified(ticket))return {state:'partial'};
+        const name=label(area);
+        const first=keywords[0];
+        if(excluded(name)||excluded(ticket.name||''))return {state:'partial'};
+        if(matches(name,wordsOf(first)))
+            return {state:'selected',documentId,name,productId:ticket.productId,keyword:first};
+        if(previous?.documentId===documentId&&previous.productId===ticket.productId&&previous.name===name&&
+           keywords.includes(previous.keyword)&&matches(name,wordsOf(previous.keyword)))
+            return {state:'selected',documentId,name,productId:ticket.productId,keyword:previous.keyword};
         return {state:'partial'};
     }
     if(order.selectedTickets.length)return {state:'partial'};
     if(!allowChanges)return {state:'partial'};
-    let candidates=[];
-    for(const area of view.seatAreas.filter(allowed)){
-        const index=view.tickets.findIndex(t=>t.ticketAreaId===area.ticketAreaId&&t.status==='onsale'&&!t.hidden&&
-            !excluded(t.name||'')&&Number.isInteger(Number(t.unit||1))&&Number(t.unit||1)>0&&
-            amount%Number(t.unit||1)===0&&(!t.purchaseLimit||amount<=Number(t.purchaseLimit))&&
-            (!t.productLimit||(amount<=Number(t.limit)&&amount<=Number(t.remain))));
-        if(index>=0)candidates.push({area,index});
+    const areas=view.seatAreas
+        .filter(a=>a.status==='onsale'&&!a.hidden&&Number(a.count)>=amount)
+        .map(area=>({area,name:label(area)})).filter(item=>!excluded(item.name));
+    let group=0;
+    const candidates=[];
+    for(;group<keywords.length;group++){
+        const words=wordsOf(keywords[group]);
+        for(const {area,name} of areas){
+            if(!matches(name,words))continue;
+            const index=view.tickets.findIndex(t=>t.ticketAreaId===area.ticketAreaId&&t.status==='onsale'&&!t.hidden&&
+                !excluded(t.name||'')&&Number.isInteger(Number(t.unit||1))&&Number(t.unit||1)>0&&
+                amount%Number(t.unit||1)===0&&(!t.purchaseLimit||amount<=Number(t.purchaseLimit))&&
+                (!t.productLimit||(amount<=Number(t.limit)&&amount<=Number(t.remain))));
+            if(index>=0)candidates.push({area,index,name});
+        }
+        if(candidates.length)break;
     }
     if(!candidates.length)return {state:'no_match'};
     let index=0;
@@ -590,7 +605,8 @@ CONST_TICKETPLUS_DIRECT_SELECT_JS = r'''(async (keyword, amount, mode, excludes,
         return Number(ticket.count)===0&&order.selectedTickets.length===0;
     }
     for(let n=0;n<amount/unit;n++){
-        if(!view.canAdd(target.index))return {state:rollback()?'no_match':'partial'};
+        if(!view.canAdd(target.index))
+            return rollback()?{state:'no_match',nextGroup:group+1}:{state:'partial'};
         const before=Number(ticket.count);view.addCount(target.index);
         if(Number(ticket.count)!==before+unit)return {state:'partial'};
         added++;
@@ -599,125 +615,8 @@ CONST_TICKETPLUS_DIRECT_SELECT_JS = r'''(async (keyword, amount, mode, excludes,
     if(location.href+'|'+performance.timeOrigin!==documentId||order.isPending||window.isEnquene)
         return {state:'partial'};
     if(!verified(ticket))return {state:'partial'};
-    return {state:'selected',documentId,name:label(target.area)};
-})(KEYWORD, AMOUNT, MODE, EXCLUDES, EXPECTED, ALLOW_CHANGES)'''
-
-
-CONST_TICKETPLUS_RETRY_LEASE_SECONDS = 5
-CONST_TICKETPLUS_RETRY_INSTALL_JS = r'''((interval, runId) => {
-    CONTEXT
-    const key=Symbol.for('ticketsHunter.ticketplus.enqueueRetry');
-    const ctx=context();if(!ctx)return {state:'loading'};
-    const {order,documentId}=ctx;
-    const owner=order[Symbol.for('ticketsHunter.ticketplus.orderOwner')] ||= {};
-    const previous=window[key];
-    if(previous?.active&&previous.documentId===documentId&&previous.owner===owner&&previous.runId===runId)
-        return {state:'active'};
-    if(previous){previous.active=false;previous.manager.eject(previous.id);}
-    const manager=window.axios?.interceptors?.response;
-    if(!manager||typeof manager.use!=='function'||typeof manager.eject!=='function')
-        return {state:'unsupported'};
-    // Never change a chain that may already own an earlier retry timer.
-    const submitted=window[Symbol.for('ticketsHunter.ticketplus.directSubmit')];
-    if(order.isPending||window.isEnquene||
-       (submitted?.documentId===documentId&&!(submitted.state==='handoff'&&submitted.owner!==owner)))
-        return {state:'pending'};
-    const control={active:true,documentId,owner,runId,interval,manager,adjusted:0,last:null,expires:Date.now()+LEASE_MS};
-    control.id=manager.use(response=>{
-        if(!control.active||Date.now()>control.expires||order._isDestroyed||order._inactive||
-           location.href+'|'+performance.timeOrigin!==documentId)return response;
-        try{
-            const url=new URL(response.config?.url,location.href);
-            const data=response.data;
-            if(url.protocol!=='https:'||url.hostname!=='queue.ticketplus.com.tw'||
-               url.pathname!=='/queue/api/v1/enqueue'||
-               String(response.config?.method).toLowerCase()!=='post'||
-               !data||Array.isArray(data)||String(data.errCode)!=='137'||
-               typeof data.waitSecond!=='number'||!Number.isFinite(data.waitSecond)||data.waitSecond<=0)
-                return response;
-            control.adjusted++;
-            control.last={original:data.waitSecond,configured:interval,localCheck:data.localCheck===true};
-            // Keep one native scheduler: only change the value its existing
-            // branch reads. Do not send requests, create timers or call enquene.
-            return {...response,data:{...data,waitSecond:interval}};
-        }catch(_){return response;}
-    });
-    window[key]=control;
-    return {state:'installed'};
-})(INTERVAL, RUN_ID)'''
-
-
-def _ticketplus_retry_interval(config_dict):
-    advanced = config_dict.get('advanced', {})
-    if advanced.get('ticketplus_enqueue_retry_experiment') is not True:
-        return None
-    value = advanced.get('ticketplus_enqueue_retry_interval', 1.0)
-    try:
-        value = float(value) if not isinstance(value, bool) else 0
-    except (TypeError, ValueError):
-        return None
-    return value if 0 < value < float('inf') else None
-
-
-async def _ticketplus_retry_prepare(tab, config_dict):
-    interval = _ticketplus_retry_interval(config_dict)
-    if interval is None:
-        return
-    if await _ticketplus_actions_paused(config_dict):
-        return
-    run_id = _state.setdefault('retry_run_id', str(time.monotonic_ns()))
-    script = CONST_TICKETPLUS_RETRY_INSTALL_JS.replace(
-        'CONTEXT', CONST_TICKETPLUS_DIRECT_CONTEXT_JS).replace('INTERVAL', json.dumps(interval)).replace(
-        'LEASE_MS', str(CONST_TICKETPLUS_RETRY_LEASE_SECONDS * 1000)).replace('RUN_ID', json.dumps(run_id))
-    try:
-        result = await tab.evaluate(script)
-        state = result.get('state', 'unknown') if isinstance(result, dict) else 'unknown'
-    except Exception:
-        state = 'unknown'
-    if state in ('installed', 'active'):
-        _state['retry_tab'] = tab
-        _state['retry_touch_at'] = time.monotonic()
-    if _state.get('retry_notice') == (id(tab), state):
-        return
-    _state['retry_notice'] = (id(tab), state)
-    message = (f'啟用原生排隊重試間隔 {interval:g} 秒；僅調整 Pending 回覆，不另外送出請求。'
-               if state in ('installed', 'active') else
-               '本輪未啟用自訂間隔（元件未就緒、不支援或已在排隊），沿用網站原流程。')
-    util.create_debug_logger(enabled=True).log('[TICKETPLUS 重試實驗] ' + message)
-
-
-async def nodriver_ticketplus_retry_reset():
-    """Eject only this experiment's interceptor; keep native site work intact."""
-    tab = _state.pop('retry_tab', None)
-    _state.pop('retry_notice', None)
-    if tab is None:
-        return
-    try:
-        await asyncio.wait_for(tab.evaluate('''(() => {
-            const key=Symbol.for('ticketsHunter.ticketplus.enqueueRetry'),control=window[key];
-            if(control){control.active=false;control.manager.eject(control.id);delete window[key];}
-        })()'''), timeout=0.5)
-    except Exception:
-        pass
-
-
-async def _ticketplus_retry_touch(config_dict):
-    tab = _state.get('retry_tab')
-    if tab is None or time.monotonic() - _state.get('retry_touch_at', 0) < 1:
-        return
-    _state['retry_touch_at'] = time.monotonic()
-    try:
-        count = await tab.evaluate('''(() => {
-            const c=window[Symbol.for('ticketsHunter.ticketplus.enqueueRetry')];
-            if(!c||!c.active)return null;
-            c.expires=Date.now()+LEASE_MS;
-            return c.adjusted;
-        })()'''.replace('LEASE_MS', str(CONST_TICKETPLUS_RETRY_LEASE_SECONDS * 1000)))
-        if isinstance(count, (int, float)) and count != _state.get('retry_adjusted_count', 0):
-            _state['retry_adjusted_count'] = count
-            util.create_debug_logger(config_dict).log(f'[TICKETPLUS 重試實驗] 已調整 {int(count)} 次 Pending 等待，仍由網站單一流程重試。')
-    except Exception:
-        pass
+    return {state:'selected',documentId,name:target.name,productId:ticket.productId,keyword:keywords[group]};
+})(ARGS)'''
 
 
 CONST_TICKETPLUS_DIRECT_SUBMIT_JS = r'''((amount, expected) => {
@@ -753,36 +652,49 @@ CONST_TICKETPLUS_DIRECT_SUBMIT_JS = r'''((amount, expected) => {
 })(AMOUNT, EXPECTED)'''
 
 
-async def _ticketplus_direct_select(tab, config_dict, keyword):
+async def _ticketplus_direct_select(tab, config_dict, keywords, *, document_id=None):
     if await _ticketplus_actions_paused(config_dict):
         return False
-    document_id = await tab.evaluate("location.href + '|' + performance.timeOrigin")
-    pending = _state.get('quantity_pending')
-    allow_changes = not pending or pending[0] != document_id
-    _state['quantity_pending'] = (document_id, 'direct', -1)
+    if document_id is None:
+        document_id = await tab.evaluate("location.href + '|' + performance.timeOrigin")
+    if not isinstance(document_id, str) or not document_id:
+        return False
     excludes = util.parse_keyword_string_to_array(config_dict.get('keyword_exclude', ''))
-    script = CONST_TICKETPLUS_DIRECT_SELECT_JS.replace('CONTEXT', CONST_TICKETPLUS_DIRECT_CONTEXT_JS).replace(
-        'KEYWORD', json.dumps(keyword)).replace('AMOUNT', json.dumps(config_dict['ticket_number'])).replace(
-        'MODE', json.dumps(config_dict.get('area_auto_select', {}).get('mode', 'from top to bottom'))).replace(
-        'EXCLUDES', json.dumps(excludes)).replace('EXPECTED', json.dumps(document_id)).replace(
-        'ALLOW_CHANGES', json.dumps(allow_changes))
-    try:
-        result = await tab.evaluate(script, await_promise=True)
-    except Exception:
-        return False  # Uncertain quantity changes must not be repeated or submitted.
-    state = result.get('state') if isinstance(result, dict) else 'unknown'
-    _state['direct_selection_state'] = state
-    if state in ('selected', 'no_match', 'unsupported', 'invalid', 'busy', 'changed'):
-        _state.pop('quantity_pending', None)
-    if state == 'selected':
-        _state['selected_ticket_row'] = {'documentId': document_id, 'name': result['name']}
-        util.create_debug_logger(config_dict).log(f'[TICKETPLUS 直接選票] {result["name"]}，已核對 {config_dict["ticket_number"]} 張。')
-        return True
-    if state == 'unsupported' and _state.get('direct_notice') != document_id:
-        _state['direct_notice'] = document_id
-        util.create_debug_logger(enabled=True).log('[TICKETPLUS 直接選票] 無法確認網站選票元件，請關閉實驗模式改用原流程。')
+    amount = config_dict['ticket_number']
+    mode = config_dict.get('area_auto_select', {}).get('mode', 'from top to bottom')
+    previous = _state.get('selected_ticket_row')
+    script = CONST_TICKETPLUS_DIRECT_SELECT_JS.replace('CONTEXT', CONST_TICKETPLUS_DIRECT_CONTEXT_JS)
+    while keywords:
+        pending = _state.get('quantity_pending')
+        allow_changes = not pending or pending[0] != document_id
+        _state['quantity_pending'] = (document_id, 'direct', -1)
+        args = ', '.join(map(json.dumps, (keywords, amount, mode, excludes, document_id, allow_changes, previous)))
+        try:
+            result = await tab.evaluate(script.replace('ARGS', args), await_promise=True)
+        except Exception:
+            return False  # Uncertain quantity changes must not be repeated or submitted.
+        state = result.get('state') if isinstance(result, dict) else 'unknown'
+        _state['direct_selection_state'] = state
+        if state in ('selected', 'no_match', 'unsupported', 'invalid', 'busy', 'changed'):
+            _state.pop('quantity_pending', None)
+        if state == 'selected':
+            _state['selected_ticket_row'] = {
+                'documentId': document_id, 'name': result['name'],
+                'productId': result.get('productId'), 'keyword': result.get('keyword'),
+            }
+            util.create_debug_logger(config_dict).log(f'[TICKETPLUS 直接選票] {result["name"]}，已核對 {amount} 張。')
+            return True
+        if state == 'unsupported' and _state.get('direct_notice') != document_id:
+            _state['direct_notice'] = document_id
+            util.create_debug_logger(enabled=True).log('[TICKETPLUS 直接選票] 無法確認網站選票元件，請關閉實驗模式改用原流程。')
+        next_group = result.get('nextGroup') if state == 'no_match' else None
+        if type(next_group) is not int or not 0 < next_group < len(keywords):
+            return False
+        # Continue only after a known rollback, and perform a fresh guarded browser action.
+        if await _ticketplus_actions_paused(config_dict):
+            return False
+        keywords = keywords[next_group:]
     return False
-
 
 async def _ticketplus_direct_submit(tab, config_dict):
     if await _ticketplus_actions_paused(config_dict):
@@ -830,53 +742,63 @@ async def _ticketplus_direct_submit(tab, config_dict):
     return False
 
 
-async def _ticketplus_reconnect_submission(tab, config_dict, document_id):
-    """Adopt browser-owned work before selecting; never retry an uncertain send."""
-    if not config_dict.get('advanced', {}).get('ticketplus_direct_flow', False):
-        return
-    if _state.get('submission_checked_document') == document_id:
-        return
+async def _ticketplus_reconnect_submission(tab, config_dict, document_id, *, force=False):
+    """Check the browser before selecting or resuming a previous submission."""
+    blocked = _state.get('submit_blocked_document') == document_id
+    if not force and _state.get('submission_checked_document') == document_id and not blocked:
+        return True
+
+    direct = config_dict.get('advanced', {}).get('ticketplus_direct_flow', False)
     script = r'''(() => {
         CONTEXT
-        const ctx=context();if(!ctx)return {state:'unavailable'};
-        const {order,documentId}=ctx;
+        const documentId=location.href+'|'+performance.timeOrigin;
         if(documentId!==EXPECTED)return {state:'changed'};
-        if(order.isPending||window.isEnquene)return {state:'pending'};
+        if(window.isEnquene)return {state:'pending'};
         const prior=window[Symbol.for('ticketsHunter.ticketplus.directSubmit')];
-        if(!prior||prior.documentId!==documentId)return {state:'fresh'};
+        const sameDocument=prior?.documentId===documentId;
+        if(!DIRECT_FLOW&&!sameDocument)return {state:'fresh'};
+        const ctx=context();if(!ctx)return {state:'unavailable'};
+        const {order}=ctx;
+        if(order.isPending)return {state:'pending'};
+        if(!sameDocument)return {state:'fresh'};
         const owner=order[Symbol.for('ticketsHunter.ticketplus.orderOwner')];
         if(prior.state==='handoff'&&prior.owner!==owner)return {state:'new_owner'};
         return {state:'uncertain'};
     })()'''.replace('CONTEXT', CONST_TICKETPLUS_DIRECT_CONTEXT_JS).replace(
-        'EXPECTED', json.dumps(document_id))
+        'DIRECT_FLOW', json.dumps(bool(direct))).replace('EXPECTED', json.dumps(document_id))
     try:
         result = await tab.evaluate(script)
     except Exception:
         result = None
     state = result.get('state') if isinstance(result, dict) else 'unavailable'
-    if state in ('unavailable', 'changed'):
-        # Do not mark checked while the SPA component is still loading.
-        if _state.get('submit_pending') != document_id:
-            _state['reconnect_loading_document'] = document_id
-        _state['submit_pending'] = document_id
-        _state['submit_blocked_document'] = document_id
+    if state not in ('fresh', 'new_owner', 'pending', 'uncertain'):
+        # Component loading is not evidence of a submission. Retry the read on the next cycle.
         if _state.get('reconnect_loading_notice') != document_id:
             _state['reconnect_loading_notice'] = document_id
-            util.create_debug_logger(enabled=True).log('[TICKETPLUS 準備中] 選票元件仍在載入，等待就緒後接手；尚未判定有舊的送出。')
-        return
+            util.create_debug_logger(enabled=True).log('[TICKETPLUS 準備中] 等待選票元件就緒，尚未送出新的選票。')
+        return False
+
     _state['submission_checked_document'] = document_id
-    if state == 'new_owner' or (state == 'fresh' and _state.get('reconnect_loading_document') == document_id):
+    _state.pop('reconnect_loading_notice', None)
+    if _state.get('submit_blocked_document') not in (None, document_id):
+        _ticketplus_clear_submit_block('已載入新的選票頁，開始核對票況。')
+    if state == 'new_owner':
         _state.pop('submit_pending', None)
-        _state.pop('submit_blocked_document', None)
-        _state.pop('submit_block_notice', None)
-    _state.pop('reconnect_loading_document', None)
-    if state == 'pending':
+        _ticketplus_clear_submit_block('網站已載入新的選票元件，開始核對票況。')
+    elif state == 'pending':
         _state['submit_pending'] = document_id
-        _state.pop('submit_blocked_document', None)
+        _ticketplus_clear_submit_block('網站仍在處理上一筆，接續監控排隊或保留結果。')
         util.create_debug_logger(enabled=True).log('[TICKETPLUS 重新接手] 網站仍在處理上一筆，接續監控，不重新選票或送出。')
     elif state == 'uncertain':
         _state['submit_pending'] = document_id
         _ticketplus_block_direct_submit(document_id, config_dict)
+    return True
+
+
+def _ticketplus_clear_submit_block(message):
+    _state.pop('submit_blocked_document', None)
+    if _state.pop('submit_block_notice', None) is not None:
+        util.write_instance_status('running', message)
 
 
 def _ticketplus_block_direct_submit(document_id, config_dict):
@@ -884,14 +806,16 @@ def _ticketplus_block_direct_submit(document_id, config_dict):
     if _state.get('submit_block_notice') == document_id:
         return
     _state['submit_block_notice'] = document_id
-    message = '上一筆送出結果尚未確認，已停止再次選票與送出。請先查看網站的排隊或訂單結果；重新連線不會清除送出防護，也不會自動重整後重送。'
+    message = ('上一筆送出結果尚未確認。請先在原分頁查看網站的排隊或訂單結果。'
+               '若確認沒有保留票券，可斷開後在 Chrome 重新開啟活動頁，再開始下一輪。')
     util.create_debug_logger(enabled=True).log('[TICKETPLUS 送出防護] ' + message)
-    util.write_instance_status('running', message)
+    util.write_instance_status('waiting_manual', message)
 
 
-CONST_TICKETPLUS_APPLY_STOCK_JS = r'''(async (expected, areas, products) => {
+CONST_TICKETPLUS_APPLY_STOCK_JS = r'''(async (expected, areas, products, amount) => {
     if(location.href+'|'+performance.timeOrigin!==expected) return {state:'changed'};
-    const q=[document.querySelector('#app')?.__vue__],seen=new Set(),views=[],orders=[];
+    const app=document.querySelector('#app')?.__vue__;
+    const q=[app],seen=new Set(),views=[],orders=[];
     while(q.length){const vm=q.shift();if(!vm||seen.has(vm))continue;seen.add(vm);q.push(...(vm.$children||[]));
         if(vm._isDestroyed||vm._inactive)continue;
         if(Array.isArray(vm.selectedTickets)&&typeof vm.beforeNext==='function')orders.push(vm);
@@ -900,15 +824,25 @@ CONST_TICKETPLUS_APPLY_STOCK_JS = r'''(async (expected, areas, products) => {
     }
     if(views.length!==1||orders.length!==1)return {state:'changed'};
     const view=views[0],order=orders[0];
-    if(window.isEnquene||order.isPending||view.loadingData||order.selectedTickets.some(t=>Number(t.count)>0)||
-       view.tickets.some(t=>Number(t.count)>0))return {state:'busy'};
+    const isCurrent=()=>location.href+'|'+performance.timeOrigin===expected &&
+        document.querySelector('#app')?.__vue__===app && !view._isDestroyed && !view._inactive &&
+        !order._isDestroyed && !order._inactive;
+    const hasSelectionOrQueue=()=>window.isEnquene||order.isPending||
+        order.selectedTickets.some(t=>Number(t.count)>0)||view.tickets.some(t=>Number(t.count)>0);
+    if(view.loadingData||hasSelectionOrQueue())return {state:'busy'};
     if(view.seatAreas.some(a=>!areas.some(r=>r.id===a.ticketAreaId))||
        view.tickets.some(t=>!products.some(r=>r.id===t.productId)))return {state:'incomplete'};
     await view.setSeatArea(areas);
+    if(!isCurrent())return {state:'changed'};
+    if(hasSelectionOrQueue())return {state:'busy'};
     await view.getProductCount(products);
     await view.$nextTick();
-    return {state:'updated',areas:view.seatAreas.map(a=>({id:a.ticketAreaId,count:a.count}))};
-})(EXPECTED, AREAS, PRODUCTS)'''
+    if(!isCurrent())return {state:'changed'};
+    if(view.loadingData||hasSelectionOrQueue())return {state:'busy'};
+    const hasStock=Number.isInteger(amount)&&amount>0&&
+        view.seatAreas.some(a=>a.status==='onsale'&&!a.hidden&&Number(a.count)>=amount);
+    return {state:'updated',documentId:expected,hasStock,areas:view.seatAreas.map(a=>({id:a.ticketAreaId,count:a.count}))};
+})(ARGS)'''
 
 
 def _ticketplus_stock_http(query, timeout):
@@ -965,28 +899,28 @@ async def _ticketplus_stock_area_mapping(context, config_dict):
     return cache[key]
 
 
-async def _ticketplus_refresh_stock(tab, config_dict):
-    """Refresh only stock data; all ticket selection and submission stays unchanged."""
+async def _ticketplus_refresh_stock(tab, config_dict, *, document_id):
+    """Return (handled, ready document) after updating stock on the current page."""
     debug = util.create_debug_logger(config_dict)
     if not util.is_auto_refresh_enabled() or await _ticketplus_actions_paused(config_dict):
-        return True
+        return True, None
     if not config_dict.get('advanced', {}).get('ticketplus_stock_api', True):
-        return await _ticketplus_click_refresh_button(tab, debug)
+        return await _ticketplus_click_refresh_button(tab, debug), None
     started = time.perf_counter()
     try:
         context = await tab.evaluate(CONST_TICKETPLUS_STOCK_CONTEXT_JS)
         if not isinstance(context, dict) or context.get('state') == 'unsupported':
-            return await _ticketplus_click_refresh_button(tab, debug)
-        if context.get('state') != 'ready':
-            return True
+            return await _ticketplus_click_refresh_button(tab, debug), None
+        if context.get('state') != 'ready' or context.get('documentId') != document_id:
+            return True, None
         mapping = await _ticketplus_stock_area_mapping(context, config_dict)
         if mapping is None:
-            return True
+            return True, None
         query = {'ticketAreaId': ','.join(mapping), 'productId': ','.join(context['productIds']),
                  '_': str(int(time.time() * 1000))}
         response = await _ticketplus_stock_request(query, config_dict)
         if response is None:
-            return True
+            return True, None
         if response.get('errCode') != '00' or not isinstance(response.get('result'), dict):
             raise ValueError('stock_api_rejected')
         result = response['result']
@@ -994,21 +928,21 @@ async def _ticketplus_refresh_stock(tab, config_dict):
         if not isinstance(areas, list) or not isinstance(products, list):
             raise ValueError('stock_api_incomplete_response')
         if not util.is_auto_refresh_enabled() or await _ticketplus_actions_paused(config_dict):
-            return True
-        script = CONST_TICKETPLUS_APPLY_STOCK_JS.replace('EXPECTED', json.dumps(context['documentId'])).replace(
-            'AREAS', json.dumps(areas)).replace('PRODUCTS', json.dumps(products))
-        applied = await tab.evaluate(script, await_promise=True)
-        if not isinstance(applied, dict) or applied.get('state') != 'updated':
+            return True, None
+        args = ', '.join(map(json.dumps, (document_id, areas, products, config_dict.get('ticket_number'))))
+        applied = await tab.evaluate(CONST_TICKETPLUS_APPLY_STOCK_JS.replace('ARGS', args), await_promise=True)
+        if (not isinstance(applied, dict) or applied.get('state') != 'updated'
+                or applied.get('documentId') != document_id):
             debug.log('[TICKETPLUS 票況 API] 頁面、選票或資料已變動，本輪不套用票況。')
-            return True
+            return True, None
         debug.log(f'[TICKETPLUS 票況 API] 更新 {len(applied["areas"])} 區完成，耗時 {time.perf_counter()-started:.3f} 秒。')
         for area in applied['areas']:
             stock = '熱賣中' if area.get('count') == 999999 else str(area.get('count'))
             debug.log(f'[TICKETPLUS 票區] {mapping.get(area["id"], "未命名票區")} | {area["id"]} | 餘額 {stock}')
-        return True
+        return True, document_id if applied.get('hasStock') is True else None
     except Exception as exc:
         debug.log(f'[TICKETPLUS 票況 API] 讀取或更新失敗（{type(exc).__name__}），保留頁面等待下次更新。')
-        return True  # Do not reload or submit because a read-only API failed.
+        return True, None  # Do not reload or submit because a read-only API failed.
 
 
 CONST_TICKETPLUS_ID_FORMAT_KEY = b'ILOVEFETIXFETIX!'
@@ -1573,13 +1507,7 @@ async def _ticketplus_date_dom_select(tab, config_dict):
 
 
 async def _ticketplus_actions_paused(config_dict):
-    paused = await check_and_handle_pause(config_dict) or await check_and_handle_quit(config_dict)
-    if paused and _state.get('retry_tab') is not None:
-        try:
-            await asyncio.wait_for(nodriver_ticketplus_retry_reset(), timeout=0.7)
-        except Exception:
-            pass
-    return paused
+    return await check_and_handle_pause(config_dict) or await check_and_handle_quit(config_dict)
 
 
 async def _ticketplus_sleep(tab, seconds, config_dict):
@@ -1587,7 +1515,6 @@ async def _ticketplus_sleep(tab, seconds, config_dict):
     while time.monotonic() < deadline:
         if await _ticketplus_actions_paused(config_dict):
             return True
-        await _ticketplus_retry_touch(config_dict)
         await asyncio.sleep(min(0.1, max(0, deadline - time.monotonic())))
     return await _ticketplus_actions_paused(config_dict)
 
@@ -1814,10 +1741,10 @@ async def _ticketplus_subscribe_queue_timing(tab, config_dict):
         util.create_debug_logger(config_dict).log('[TICKETPLUS 排隊計時] 瀏覽器事件監聽無法啟用，仍保留程式階段計時。')
 
 
-async def nodriver_ticketplus_unified_select(tab, config_dict, area_keyword):
+async def nodriver_ticketplus_unified_select(tab, config_dict, area_keyword, *, document_id=None):
     """TicketPlus unified selector - language-independent ticket type/area selection."""
     if config_dict.get('advanced', {}).get('ticketplus_direct_flow', False):
-        return await _ticketplus_direct_select(tab, config_dict, area_keyword)
+        return await _ticketplus_direct_select(tab, config_dict, [area_keyword], document_id=document_id)
     debug = util.create_debug_logger(config_dict)
     auto_select_mode = config_dict["area_auto_select"]["mode"]
     # Fallback is applied only after all ordered keyword groups fail.
@@ -2103,7 +2030,6 @@ async def nodriver_ticketplus_unified_select(tab, config_dict, area_keyword):
 
 async def nodriver_ticketplus_click_next_button_unified(tab, config_dict):
     """TicketPlus unified next button clicker - layout_style independent."""
-    await _ticketplus_retry_prepare(tab, config_dict)
     if config_dict.get('advanced', {}).get('ticketplus_direct_flow', False):
         return await _ticketplus_direct_submit(tab, config_dict)
     debug = util.create_debug_logger(config_dict)
@@ -2184,11 +2110,12 @@ def _is_terms_checkbox_label(label_text):
     return any(kw in text for kw in CONST_TICKETPLUS_AGREE_KEYWORDS)
 
 
-async def nodriver_ticketplus_ticket_agree(tab, config_dict):
+async def nodriver_ticketplus_ticket_agree(tab, config_dict, *, document_id=None):
     """Read, click and verify terms together, without per-element CDP trips."""
     if await _ticketplus_actions_paused(config_dict):
         return False
-    script = r'''(async () => {
+    script = r'''(async (expected) => {
+        if(expected && location.href+'|'+performance.timeOrigin!==expected)return false;
         if(!/^\/order\/[^/]+\/[^/]+\/?$/i.test(location.pathname))return false;
         const labelOf=LABEL, include=INCLUDE, exclude=EXCLUDE;
         const terms=Array.from(document.querySelectorAll('input[type="checkbox"]')).filter(el=>{
@@ -2203,9 +2130,10 @@ async def nodriver_ticketplus_ticket_agree(tab, config_dict):
         const root=document.querySelector('#app')?.__vue__;
         if(root&&typeof root.$nextTick==='function')await root.$nextTick();
         return terms.every(el=>el.isConnected&&el.checked);
-    })()'''.replace('LABEL', CONST_TICKETPLUS_CHECKBOX_LABEL_JS.strip()).replace(
+    })(DOCUMENT_ID)'''.replace('LABEL', CONST_TICKETPLUS_CHECKBOX_LABEL_JS.strip()).replace(
         'INCLUDE', json.dumps(CONST_TICKETPLUS_AGREE_KEYWORDS)).replace(
-        'EXCLUDE', json.dumps(CONST_TICKETPLUS_AGREE_EXCLUDE_KEYWORDS))
+        'EXCLUDE', json.dumps(CONST_TICKETPLUS_AGREE_EXCLUDE_KEYWORDS)).replace(
+        'DOCUMENT_ID', json.dumps(document_id))
     try:
         return bool(await tab.evaluate(script, await_promise=True))
     except Exception:
@@ -2508,7 +2436,6 @@ async def _ticketplus_process_confirmation(tab, url, config_dict):
     if not isinstance(current, dict) or current.get('url') != url:
         return
     _ticketplus_queue_mark(f'確認頁網址已核對：{route}', config_dict)
-    await nodriver_ticketplus_retry_reset()
     _state.pop('submit_pending', None)
     _state['is_ticket_assigned'] = True
     if route == 'confirmseat':
@@ -2668,10 +2595,23 @@ async def _ticketplus_monitor_queue(tab, config_dict, debug):
     return "timeout"
 
 
-async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser):
+def _ticketplus_can_continue_stock_refresh(config_dict, config_mtime):
+    if not util.is_auto_refresh_enabled():
+        return False
+    path = config_dict.get('_runtime_config_path')
+    if not path or config_mtime is None:
+        return False
+    try:
+        return os.path.getmtime(path) == config_mtime
+    except OSError:
+        return False
+
+
+async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser, *,
+                                  expected_document=None, config_mtime=None):
     """TicketPlus order processing - supports three layout detection modes.
 
-    Modifies _state in place (no return value).
+    Returns the ready document after a confirmed stock update, otherwise None.
     """
     debug = util.create_debug_logger(config_dict)
 
@@ -2679,9 +2619,16 @@ async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser):
         return
     await _ticketplus_subscribe_queue_timing(tab, config_dict)
     document_id = await tab.evaluate("location.href + '|' + performance.timeOrigin")
+    if not isinstance(document_id, str) or not document_id:
+        return
+    if expected_document is not None and (
+            document_id != expected_document or not _ticketplus_can_continue_stock_refresh(config_dict, config_mtime)):
+        return
     _ticketplus_timing('開始選票', config_dict, document_id)
-    await _ticketplus_reconnect_submission(tab, config_dict, document_id)
-    if _state.get('submit_pending') == document_id and document_id:
+    if not await _ticketplus_reconnect_submission(
+            tab, config_dict, document_id, force=expected_document is not None):
+        return
+    if _state.get('submit_pending') == document_id:
         if _state.get('submit_blocked_document') == document_id:
             _ticketplus_block_direct_submit(document_id, config_dict)
             return
@@ -2702,6 +2649,8 @@ async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser):
     if _state.get("is_ticket_assigned", False):
         debug.log("Ticket selection completed, skipping duplicate execution")
         return
+    if expected_document is not None and not _ticketplus_can_continue_stock_refresh(config_dict, config_mtime):
+        return
 
     # The selector already checks real ticket controls; layout/button reads
     # here were diagnostic only and duplicated browser round trips.
@@ -2712,18 +2661,19 @@ async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser):
     debug.log(f"[TicketPlus] Parsed keywords: {keyword_array}")
     debug.log(f"[TicketPlus] Total keyword groups: {len(keyword_array)}")
 
-    need_select_ticket = True
-
-    debug.log(f"Ticket selection is always required (TicketPlus quirk)")
-
     is_price_assign_by_bot = False
-    keyword_matched = False
-
-    if len(keyword_array) > 0:
+    if config_dict.get('advanced', {}).get('ticketplus_direct_flow', False):
+        keywords = keyword_array or [""]
+        if keyword_array and config_dict.get('area_auto_fallback', False):
+            keywords = [*keyword_array, ""]
+        is_price_assign_by_bot = await _ticketplus_direct_select(tab, config_dict, keywords, document_id=document_id)
+    elif keyword_array:
+        keyword_matched = False
         for keyword_index, area_keyword_item in enumerate(keyword_array):
             debug.log(f"[TicketPlus AREA KEYWORD] Trying keyword #{keyword_index + 1}/{len(keyword_array)}: '{area_keyword_item}'")
 
-            is_price_assign_by_bot = await nodriver_ticketplus_unified_select(tab, config_dict, area_keyword_item)
+            is_price_assign_by_bot = await nodriver_ticketplus_unified_select(
+                tab, config_dict, area_keyword_item, document_id=document_id)
 
             if is_price_assign_by_bot:
                 keyword_matched = True
@@ -2737,12 +2687,10 @@ async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser):
         if not keyword_matched:
             debug.log(f"[TicketPlus AREA KEYWORD] All {len(keyword_array)} keywords failed to match")
             if config_dict.get('area_auto_fallback', False):
-                is_price_assign_by_bot = await nodriver_ticketplus_unified_select(tab, config_dict, "")
+                is_price_assign_by_bot = await nodriver_ticketplus_unified_select(tab, config_dict, "", document_id=document_id)
     else:
         debug.log(f"[TicketPlus AREA KEYWORD] No keyword specified, using auto select mode")
-        is_price_assign_by_bot = await nodriver_ticketplus_unified_select(tab, config_dict, "")
-
-    is_need_refresh = not is_price_assign_by_bot
+        is_price_assign_by_bot = await nodriver_ticketplus_unified_select(tab, config_dict, "", document_id=document_id)
 
     if is_price_assign_by_bot:
         _ticketplus_timing('票數已確認', config_dict)
@@ -2751,14 +2699,17 @@ async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser):
 
         debug.log("Ticket selection successful, processing discount code and submit")
 
-        is_answer_sent, _state["fail_list"], is_question_popup = await nodriver_ticketplus_order_exclusive_code(tab, config_dict, _state["fail_list"])
+        _, _state["fail_list"], _ = await nodriver_ticketplus_order_exclusive_code(
+            tab, config_dict, _state["fail_list"], document_id=document_id)
         _ticketplus_timing('資格欄位已處理', config_dict)
 
         if await _ticketplus_actions_paused(config_dict):
             return
-        terms_confirmed = await nodriver_ticketplus_ticket_agree(tab, config_dict)
+        terms_confirmed = await nodriver_ticketplus_ticket_agree(tab, config_dict, document_id=document_id)
         _ticketplus_timing('條款已確認' if terms_confirmed else '條款勾選未確認（以網站驗證為準）', config_dict)
 
+        if expected_document is not None and not _ticketplus_can_continue_stock_refresh(config_dict, config_mtime):
+            return
         is_form_submitted = await nodriver_ticketplus_click_next_button_unified(tab, config_dict)
 
         if is_form_submitted:
@@ -2809,6 +2760,8 @@ async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser):
         if _ticketplus_hold_unresolved_quantity(document_id):
             return
 
+        if expected_document is not None:
+            return
         auto_reload_interval = config_dict["advanced"].get("auto_reload_page_interval", 0)
         if auto_reload_interval >= 0:
             if auto_reload_interval > 0:
@@ -2816,10 +2769,12 @@ async def nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser):
                 await sleep_before_auto_refresh(auto_reload_interval)
             debug.log("[AUTO RELOAD] Refreshing ticket count...")
             try:
-                clicked = await _ticketplus_refresh_stock(tab, config_dict)
-                if not clicked:
+                handled, updated_document = await _ticketplus_refresh_stock(tab, config_dict, document_id=document_id)
+                if not handled:
                     await reload_page_if_enabled(tab)
                     debug.log("[AUTO RELOAD] Full page reload (button not found)")
+                elif updated_document and config_dict.get('advanced', {}).get('ticketplus_direct_flow', False):
+                    return updated_document
             except Exception as reload_exc:
                 debug.log(f"[AUTO RELOAD] Reload failed: {reload_exc}")
 
@@ -2977,8 +2932,8 @@ CONST_TICKETPLUS_DISCOUNT_STRONG_KEYWORDS = [
     "加購",
 ]
 
-CONST_TICKETPLUS_EXCLUSIVE_CODE_SCAN_JS = '''
-    (function() {
+CONST_TICKETPLUS_EXCLUSIVE_CODE_FIELDS_JS = r'''
+    function exclusiveCodeFields() {
         const fields = [];
         const containers = document.querySelectorAll('.exclusive-code');
         for (let i = 0; i < containers.length; i++) {
@@ -2988,6 +2943,7 @@ CONST_TICKETPLUS_EXCLUSIVE_CODE_SCAN_JS = '''
                           container.querySelector('input[type="text"]');
             if (!input) continue;
             fields.push({
+                input,
                 index: i,
                 label: label ? (label.textContent || '').trim() : '',
                 placeholder: input.getAttribute('placeholder') || '',
@@ -2996,8 +2952,24 @@ CONST_TICKETPLUS_EXCLUSIVE_CODE_SCAN_JS = '''
             });
         }
         return fields;
-    })();
+    }
 '''
+
+
+CONST_TICKETPLUS_EXCLUSIVE_CODE_SCAN_JS = r'''((expected, direct) => {
+    const documentId=location.href+'|'+performance.timeOrigin;
+    if(expected && documentId!==expected)return null;
+    FIELD_READER
+    const fields=exclusiveCodeFields().map(({input,...field})=>field);
+    if (fields.length || !direct || document.querySelector('.exclusive-code'))
+        return {documentId,fields,noQualification:false};
+    CONTEXT
+    const ctx=context();
+    const noQualification=ctx?.order.isReady===true && ctx.view.loadingData===false &&
+        ctx.order.hasSerial===false && 'transactionValidType' in ctx.order &&
+        !ctx.order.transactionValidType;
+    return {documentId,fields,noQualification};
+})(ARGS)'''
 
 
 def _normalize_ticketplus_field_text(label, placeholder):
@@ -3035,28 +3007,28 @@ def _get_ticketplus_card_prefix_length(label, placeholder):
     return 0
 
 
-def _ticketplus_exclusive_code_fill_js(plan):
-    """Build the fill script for an already-decided list of {index, value}."""
+def _ticketplus_exclusive_code_fill_js(plan, document_id):
+    """Fill only the empty fields from the current document's scan."""
     return f'''
         (function() {{
+            if(location.href+'|'+performance.timeOrigin!=={json.dumps(document_id)})return 0;
             {CONST_NATIVE_INPUT_SETTER_JS}
+            {CONST_TICKETPLUS_EXCLUSIVE_CODE_FIELDS_JS}
             const plan = {json.dumps(plan)};
-            const containers = document.querySelectorAll('.exclusive-code');
             let filled = 0;
             for (const item of plan) {{
-                const container = containers[item.index];
-                if (!container) continue;
-                const input = container.querySelector('.v-text-field__slot input[type="text"]') ||
-                              container.querySelector('input[type="text"]');
-                if (!input) continue;
-                if (setNativeInputValue(input, item.value)) filled++;
+                const field = exclusiveCodeFields().find(candidate => candidate.index === item.index);
+                if (!field || field.value || field.input.disabled || field.input.readOnly ||
+                    field.label !== item.label || field.placeholder !== item.placeholder ||
+                    field.maxLength !== item.maxLength) continue;
+                if (setNativeInputValue(field.input, item.value)) filled++;
             }}
             return filled;
         }})();
     '''
 
 
-async def nodriver_ticketplus_order_exclusive_code(tab, config_dict, fail_list):
+async def nodriver_ticketplus_order_exclusive_code(tab, config_dict, fail_list, *, document_id=None):
     """Fill the .exclusive-code inputs: a discount serial, or a card prefix.
 
     Cardholder-exclusive events (a bank's priority window, for instance) put a
@@ -3084,10 +3056,21 @@ async def nodriver_ticketplus_order_exclusive_code(tab, config_dict, fail_list):
         # the page: an un-awaited page-side promise reports nothing back and
         # keeps running after this call has returned.
         waited = 0.0
-        fields = []
+        direct = bool(config_dict.get('advanced', {}).get('ticketplus_direct_flow'))
+        args = json.dumps(document_id) + ', ' + json.dumps(direct)
+        script = CONST_TICKETPLUS_EXCLUSIVE_CODE_SCAN_JS.replace(
+            'FIELD_READER', CONST_TICKETPLUS_EXCLUSIVE_CODE_FIELDS_JS).replace(
+            'CONTEXT', CONST_TICKETPLUS_DIRECT_CONTEXT_JS).replace('ARGS', args)
         while True:
-            fields = await tab.evaluate(CONST_TICKETPLUS_EXCLUSIVE_CODE_SCAN_JS)
-            if fields:
+            snapshot = await tab.evaluate(script)
+            scanned_document = snapshot.get('documentId') if isinstance(snapshot, dict) else None
+            if not isinstance(scanned_document, str) or not scanned_document:
+                return False, fail_list, False
+            if document_id is not None and scanned_document != document_id:
+                return False, fail_list, False
+            document_id = scanned_document
+            fields = snapshot.get('fields', [])
+            if fields or snapshot.get('noQualification') is True:
                 break
             if waited >= CONST_TICKETPLUS_EXCLUSIVE_CODE_WAIT:
                 break
@@ -3150,13 +3133,16 @@ async def nodriver_ticketplus_order_exclusive_code(tab, config_dict, fail_list):
                           f"but the configured value is {len(value)}; leaving it alone")
                 continue
 
-            plan.append({"index": field.get('index'), "value": value, "kind": kind})
+            plan.append({"index": field.get('index'), "value": value, "kind": kind,
+                         "label": label, "placeholder": placeholder, "maxLength": max_length})
 
         if not plan:
             debug.log("[EXCLUSIVE CODE] Nothing to fill")
             return False, fail_list, False
 
-        filled = await tab.evaluate(_ticketplus_exclusive_code_fill_js(plan))
+        if await _ticketplus_actions_paused(config_dict):
+            return False, fail_list, False
+        filled = await tab.evaluate(_ticketplus_exclusive_code_fill_js(plan, document_id))
         if filled:
             kinds = ", ".join(sorted({item["kind"] for item in plan}))
             debug.log(f"[EXCLUSIVE CODE] Filled {filled} field(s): {kinds}")
@@ -3170,7 +3156,58 @@ async def nodriver_ticketplus_order_exclusive_code(tab, config_dict, fail_list):
         return False, fail_list, False
 
 
-async def nodriver_ticketplus_main(tab, url, config_dict, ocr, Captcha_Browser):
+async def _ticketplus_prepare_order_page(tab, config_dict, debug, *, expected_document=None, config_mtime=None):
+    cycle_started = time.monotonic()
+    _state["start_time"] = time.time()
+
+    is_first_visit = not _state.get("order_page_visited", False)
+    if is_first_visit:
+        max_wait = 2000
+        _state["order_page_visited"] = True
+    else:
+        max_wait = 1000
+
+    if expected_document is not None:
+        max_wait = 0
+    if debug.enabled:
+        visit_type = "First visit" if is_first_visit else "Reload"
+        debug.log(f"[VUE INIT] {visit_type}, dynamic detection (max {max_wait}ms)...")
+
+    is_ready = await nodriver_ticketplus_wait_for_vue_ready(tab, max_wait_ms=max_wait)
+    document_id = _state.pop('readiness_document', None)
+    if document_id and _state.get('cycle_document') != document_id:
+        _state.update(cycle_document=document_id, cycle_started_at=cycle_started)
+
+    debug.log(f"[VUE INIT] Vue.js ready: {is_ready}")
+
+    if not is_ready:
+        return False
+    if expected_document is not None and (
+            document_id != expected_document or await _ticketplus_actions_paused(config_dict)
+            or not _ticketplus_can_continue_stock_refresh(config_dict, config_mtime)):
+        return False
+    _state['cycle_ready_at'] = time.monotonic()
+
+    await nodriver_ticketplus_accept_realname_card(tab)
+    is_order_fail_handled = await nodriver_ticketplus_accept_order_fail(tab, debug)
+
+    if is_order_fail_handled is True:
+        _state.pop('submit_pending', None)
+        debug.log("[ORDER FAIL] Reloading page to refresh ticket availability")
+        try:
+            await reload_page_if_enabled(tab)
+            await asyncio.sleep(0.5)
+        except Exception as reload_exc:
+            debug.log(f"[ORDER FAIL] Reload failed: {reload_exc}")
+        _state["order_page_visited"] = False
+        return False
+    elif is_order_fail_handled is None:
+        debug.log("[ORDER FAIL][DEGRADED] Detection unavailable, skipping order submission this cycle")
+        return False
+    return True
+
+
+async def nodriver_ticketplus_main(tab, url, config_dict, ocr, Captcha_Browser, *, config_mtime=None):
     """TicketPlus main entry point.
 
     Returns:
@@ -3238,49 +3275,17 @@ async def nodriver_ticketplus_main(tab, url, config_dict, ocr, Captcha_Browser):
             is_event_page = True
 
         if is_event_page:
-            cycle_started = time.monotonic()
-            _state["start_time"] = time.time()
-
-            is_first_visit = not _state.get("order_page_visited", False)
-            if is_first_visit:
-                max_wait = 2000
-                _state["order_page_visited"] = True
-            else:
-                max_wait = 1000
-
-            if debug.enabled:
-                visit_type = "First visit" if is_first_visit else "Reload"
-                debug.log(f"[VUE INIT] {visit_type}, dynamic detection (max {max_wait}ms)...")
-
-            is_ready = await nodriver_ticketplus_wait_for_vue_ready(tab, max_wait_ms=max_wait)
-            document_id = _state.pop('readiness_document', None)
-            if document_id and _state.get('cycle_document') != document_id:
-                _state.update(cycle_document=document_id, cycle_started_at=cycle_started)
-
-            debug.log(f"[VUE INIT] Vue.js ready: {is_ready}")
-
-            if not is_ready:
+            if not await _ticketplus_prepare_order_page(tab, config_dict, debug):
                 return _get_status()
-            _state['cycle_ready_at'] = time.monotonic()
-
-            is_button_pressed = await nodriver_ticketplus_accept_realname_card(tab)
-            is_order_fail_handled = await nodriver_ticketplus_accept_order_fail(tab, debug)
-
-            if is_order_fail_handled is True:
-                _state.pop('submit_pending', None)
-                debug.log("[ORDER FAIL] Reloading page to refresh ticket availability")
-                try:
-                    await reload_page_if_enabled(tab)
-                    await asyncio.sleep(0.5)
-                except Exception as reload_exc:
-                    debug.log(f"[ORDER FAIL] Reload failed: {reload_exc}")
-                _state["order_page_visited"] = False
-                return _get_status()
-            elif is_order_fail_handled is None:
-                debug.log("[ORDER FAIL][DEGRADED] Detection unavailable, skipping order submission this cycle")
-                return _get_status()
-
-            await nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser)
+            updated_document = await nodriver_ticketplus_order(tab, config_dict, ocr, Captcha_Browser)
+            if (updated_document and _ticketplus_can_continue_stock_refresh(config_dict, config_mtime)
+                    and not await _ticketplus_actions_paused(config_dict)
+                    and await _ticketplus_prepare_order_page(
+                        tab, config_dict, debug, expected_document=updated_document, config_mtime=config_mtime)):
+                debug.log('[TICKETPLUS 票況 API] 同頁更新後立即接續選票。')
+                await nodriver_ticketplus_order(
+                    tab, config_dict, ocr, Captcha_Browser,
+                    expected_document=updated_document, config_mtime=config_mtime)
 
     else:
         _state["fail_list"] = []

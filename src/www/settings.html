@@ -321,9 +321,6 @@
           <div class="col-sm-10 col-lg-8 col-xl-6">
             <div class="form-check"><input type="checkbox" class="form-check-input" id="ticketplus_direct_flow" /><label class="form-check-label" for="ticketplus_direct_flow">直接設定選票並呼叫網站送出函式</label></div>
             <small class="form-text text-muted">保留區域關鍵字優先順序與網站驗證，進入購票資料確認頁後停下。預設關閉，切換後請斷開再重新開始。</small>
-            <div class="form-check mt-2"><input type="checkbox" class="form-check-input" id="ticketplus_enqueue_retry_experiment" /><label class="form-check-label" for="ticketplus_enqueue_retry_experiment">自訂 enqueue 排隊重試間隔（實驗）</label></div>
-            <div class="mt-2"><label for="ticketplus_enqueue_retry_interval">重試間隔（秒）</label><input class="form-control" id="ticketplus_enqueue_retry_interval" type="number" min="0" step="any" value="1" /></div>
-            <small class="form-text text-muted">預設關閉，間隔預設 1 秒，可填任意大於 0 的秒數。只改網站 Pending 回覆的等待秒數，不新增第二組重試；仍可能等待或遇到票區限制，無法保證提早放行。變更請斷開再重新開始，已在排隊的本輪不接管。</small>
           </div>
         </div>
         <h5 class="ticket-section-title">購票目標與選票方式</h5>

@@ -282,8 +282,6 @@ def get_default_config():
     config_dict["advanced"]["ibon_submit_api_timeout"] = 10
     config_dict["advanced"]["ibon_submit_recovery_limit"] = 3
     config_dict["advanced"]["ticketplus_direct_flow"] = False
-    config_dict["advanced"]["ticketplus_enqueue_retry_experiment"] = False
-    config_dict["advanced"]["ticketplus_enqueue_retry_interval"] = 1.0
     config_dict["advanced"]["ticketplus_session_api"] = True
     config_dict["advanced"]["ticketplus_session_api_cache_seconds"] = 60
     # remote_url will be dynamically generated based on server_port
@@ -388,6 +386,11 @@ def get_instance_status(profile_name, manager=None):
             result['detail'] = '工作程序已待命，尚未開始搶票。' if worker.ready.is_set() else '正在背景準備工作程序，尚未連接 Chrome。'
     return result
 
+def _remove_ticketplus_retry_settings(advanced):
+    advanced.pop("ticketplus_enqueue_retry_experiment", None)
+    advanced.pop("ticketplus_enqueue_retry_interval", None)
+
+
 def migrate_config(config_dict):
     """Migrate old config structure to new structure."""
     if config_dict is None:
@@ -409,6 +412,7 @@ def migrate_config(config_dict):
     if "advanced" in config_dict:
         config_dict["advanced"].pop("funone_auto_next", None)
         config_dict["advanced"].pop("funone_entry_retry_interval", None)
+        _remove_ticketplus_retry_settings(config_dict["advanced"])
         config_dict["advanced"].setdefault("browser_connection_mode", "attach")
         config_dict["advanced"].setdefault("browser_port", 19327)
         if "server_port" not in config_dict["advanced"]:
@@ -1092,6 +1096,7 @@ class SaveJsonHandler(tornado.web.RequestHandler):
             config_filepath = get_profile_filepath(profile_name)
             os.makedirs(os.path.dirname(config_filepath), exist_ok=True)
             config_dict = _body
+            _remove_ticketplus_retry_settings(config_dict["advanced"])
 
             if config_dict["kktix"]["max_dwell_time"] > 0:
                 if config_dict["kktix"]["max_dwell_time"] < 15:

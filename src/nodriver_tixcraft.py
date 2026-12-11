@@ -872,10 +872,6 @@ async def main(args, ocr_loader=None):
         checkout_handoff = session.get("tixcraft_checkout_handoff", False)
         disconnected = False
         try:
-            await asyncio.wait_for(nodriver_ticketplus_retry_reset(), timeout=0.7)
-        except (Exception, asyncio.CancelledError):
-            pass
-        try:
             await asyncio.wait_for(
                 nodriver_disconnect_browser(session.get("browser"), preserve_process=checkout_handoff),
                 timeout=4 if checkout_handoff else 3,
@@ -1123,7 +1119,6 @@ async def _run_bot(args, session):
         if external_browser and not is_quit_bot:
             if await check_and_handle_pause(config_dict):
                 if not external_disconnected:
-                    await nodriver_ticketplus_retry_reset()
                     await nodriver_disconnect_browser(driver)
                     session["browser"] = None
                     external_disconnected = True
@@ -1165,7 +1160,6 @@ async def _run_bot(args, session):
                 if disconnect_requested:
                     await _disconnect_platform_run(session)
                 if external_browser or disconnect_requested:
-                    await nodriver_ticketplus_retry_reset()
                     await nodriver_disconnect_browser(driver, preserve_process=disconnect_requested)
                 else:
                     await driver.stop()
@@ -1315,7 +1309,8 @@ async def _run_bot(args, session):
 
         # https://ticketplus.com.tw/*
         if 'ticketplus.com' in url and not ticketplus_handoff_done:
-            tp_status = await nodriver_ticketplus_main(tab, url, config_dict, ocr, Captcha_Browser)
+            tp_status = await nodriver_ticketplus_main(
+                tab, url, config_dict, ocr, Captcha_Browser, config_mtime=config_mtime)
             if isinstance(tp_status, dict) and tp_status.get('handoff_ready', False):
                 print('[TICKETPLUS] 已交由使用者確認購票資料與後續付款；尚未確認購票完成。')
                 ticketplus_handoff_done = True

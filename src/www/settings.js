@@ -1450,9 +1450,7 @@ function load_settins_to_form(settings)
         server_port.value = settings.advanced.server_port || 16888;
         browser_connection_mode.value = settings.advanced.browser_connection_mode || 'attach';
         document.getElementById('ticketplus_direct_flow').checked = settings.advanced.ticketplus_direct_flow === true;
-        document.getElementById('ticketplus_enqueue_retry_experiment').checked = settings.advanced.ticketplus_enqueue_retry_experiment === true;
         document.getElementById('tixcraft_api_submit_experiment').checked = settings.advanced.tixcraft_api_submit_experiment === true;
-        document.getElementById('ticketplus_enqueue_retry_interval').value = settings.advanced.ticketplus_enqueue_retry_interval ?? 1;
         browser_port.value = settings.advanced.browser_port ?? 19327;
         proxy_server_port.value  = settings.advanced.proxy_server_port;
         window_size.value  = settings.advanced.window_size;
@@ -1722,13 +1720,6 @@ function save_changes_to_dict(silent_flag)
         message(uiText('telegram_restart_invalid_credentials'));
         return false;
     }
-    const retryEnabled = document.getElementById('ticketplus_enqueue_retry_experiment').checked;
-    const retryInterval = Number(document.getElementById('ticketplus_enqueue_retry_interval').value);
-    const validRetryInterval = Number.isFinite(retryInterval) && retryInterval > 0;
-    if (retryEnabled && !validRetryInterval) {
-        message('TicketPlus 重試間隔請填寫大於 0 的秒數。');
-        return false;
-    }
     const reloadInterval = Number(auto_reload_page_interval.value);
     if (!Number.isFinite(reloadInterval) || reloadInterval <= 0) {
         message('自動重整間隔請填寫大於 0 的秒數；停用重整請使用自動重整開關。');
@@ -1803,9 +1794,7 @@ function save_changes_to_dict(silent_flag)
             settings.advanced.server_port = parseInt(server_port.value) || 16888;
             settings.advanced.browser_connection_mode = browser_connection_mode.value;
             settings.advanced.ticketplus_direct_flow = document.getElementById('ticketplus_direct_flow').checked;
-            settings.advanced.ticketplus_enqueue_retry_experiment = retryEnabled;
             settings.advanced.tixcraft_api_submit_experiment = document.getElementById('tixcraft_api_submit_experiment').checked;
-            settings.advanced.ticketplus_enqueue_retry_interval = validRetryInterval ? retryInterval : 1;
             settings.advanced.browser_port = browserPortValue;
             settings.advanced.proxy_server_port = proxy_server_port.value;
             settings.advanced.window_size = window_size.value;
