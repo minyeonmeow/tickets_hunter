@@ -3571,11 +3571,18 @@ async def _watch_tixcraft_order_check(tab, config_dict):
             body, encoded = await tab.send(cdp.network.get_response_body(event.request_id))
             if encoded:
                 body = base64.b64decode(body).decode("utf-8")
-            if len(body) > 4096 or not ticket_http.is_order_stock_rejection(json.loads(body), ticket_url):
+            if len(body) > 4096:
                 return
+            value = json.loads(body)
+            result = ticket_http.check_result(value, ticket_url)
+            rejected = ticket_http.is_order_stock_rejection(value, ticket_url)
         except Exception:
             return
-        if _state.get("order_check_watch") is watch and _state.get("tixcraft_submit_pending") == pending:
+        if _state.get("order_check_watch") is not watch or _state.get("tixcraft_submit_pending") != pending:
+            return
+        if result and result["state"] == "waiting":
+            _tixcraft_http_log(config_dict, "原按鈕模式：網站要求等待 %s 秒，由網站排隊頁安排下次查詢。" % result["delay"])
+        elif rejected:
             _state["tixcraft_submission_rejection"] = {
                 "source": "check", "origin": origin, "route": ticket_url, "instance": util.get_instance_id(),
             }
