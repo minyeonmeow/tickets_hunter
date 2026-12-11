@@ -218,6 +218,7 @@ async def read_html(tab, url, frame_id):
 
 
 CONST_SNAPSHOT_JS = r'''(() => {
+    const readStarted=performance.now();
     RESET_LOGIC
     const reset=resetSubmission(RESET_DATA);
     CAPTCHA_LOGIC
@@ -257,7 +258,10 @@ CONST_SNAPSHOT_JS = r'''(() => {
             c.getContext('2d').drawImage(image,0,0);imageData=c.toDataURL('image/png').split(',')[1];}catch(_){}
     }
     const areaName=(document.querySelector('.select-area span')?.textContent||'').trim();
+    const navigation=performance.getEntriesByType('navigation')[0];
     return {supported:true,document_id:doc,rows,area_name:areaName,ready:document.readyState,has_captcha:!!verify,captcha:captchaId(),image:imageData,
+        document_response_start_ms:navigation?.responseStart,document_response_end_ms:navigation?.responseEnd,
+        document_interactive_ms:navigation?.domInteractive,browser_read_started_ms:readStarted,
         captcha_filled:!!verify&&verify.value.length===4,captcha_ready:!verify||!!image?.complete&&!!image.naturalWidth,released:reset.cleared};
 })()'''
 

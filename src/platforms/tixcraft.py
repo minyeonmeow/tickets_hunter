@@ -2833,17 +2833,7 @@ async def _tixcraft_http_catalog(tab, url, config):
         if flow['date']:
             flow['entry'] = chosen
             return await _tixcraft_click_date_entry(tab, config, flow)
-        if await _tixcraft_actions_paused(config):
-            return True
-        if (await ticket_http.page_identity(tab))[:2] != flow['identity']:
-            _state.pop('http_catalog', None)
-            return True
-        _tixcraft_http_time(config, '偵測到有票，直接進入選票頁')
-        _state.update(http_ticket_navigation_started=time.monotonic(), http_ticket_navigation_url=chosen['url'])
-        _state['http_selected_area'] = {'url': chosen['url'], 'row': dict(chosen), 'preferences': _tixcraft_area_preferences(config)}
-        await tab.get(chosen['url'])
-        _state.pop('http_catalog', None)
-        return True
+        return await _tixcraft_open_ticket_page(tab, config, flow, chosen)
     flow['due'] = time.monotonic() + max(0, float(config.get('advanced', {}).get('auto_reload_page_interval', 1)))
     if not flow['date']:
         _tixcraft_http_log(config, _tixcraft_http_area_diagnostics(rows, config))
@@ -2851,13 +2841,81 @@ async def _tixcraft_http_catalog(tab, url, config):
     return True
 
 
+async def _tixcraft_open_ticket_page(tab, config, flow, chosen):
+    source = (*flow['identity'], flow['frame'])
+    if await _tixcraft_actions_paused(config):
+        return True
+    if await ticket_http.page_identity(tab) != source:
+        _state.pop('http_catalog', None)
+        return True
+    if await _tixcraft_actions_paused(config):
+        return True
+
+    url = chosen['url']
+    selected = {'url': url, 'row': dict(chosen), 'preferences': _tixcraft_area_preferences(config)}
+    _tixcraft_http_time(config, '偵測到有票，直接進入選票頁')
+    navigation = {'tab': tab, 'source': source, 'selected': selected, 'started': time.monotonic()}
+    _state['http_area_navigation'] = navigation
+    _state.pop('http_catalog', None)
+    _state.pop('http_selected_area', None)
+    _state.pop('http_ticket_navigation', None)
+    try:
+        frame, loader, error, download = await tab.send(cdp.page.navigate(url, frame_id=flow['frame']))
+    except Exception as exc:
+        _tixcraft_http_log(config, '無法確認選票頁導覽結果（%s），等待瀏覽器頁面更新。' % type(exc).__name__)
+    else:
+        if frame == flow['frame'] and loader and str(loader) != source[1] and not error and not download:
+            navigation['destination'] = (url, str(loader), frame)
+            _tixcraft_http_log(config, '細部計時：Chrome 已回覆選票頁導覽，耗時 %.3f 秒。' % (
+                time.monotonic() - navigation['started']))
+        else:
+            _tixcraft_http_log(config, 'Chrome 未確認切換至選票頁，等待瀏覽器頁面更新。')
+    # Give the runner's normal frame-tree fallback a chance to reconcile an old cached URL.
+    navigation['review_at'] = time.monotonic() + 1
+    navigation['retry_due'] = navigation['review_at'] + max(0, flow['interval'] - 1)
+    return True
+
+
+async def _tixcraft_http_navigation_waiting(tab, url):
+    navigation = _state.get('http_area_navigation')
+    if not navigation:
+        return False
+    source = navigation['source']
+    selected = navigation['selected']
+    if navigation['tab'] is not tab or url not in (source[0], selected['url']):
+        _state.pop('http_area_navigation', None)
+        return False
+    if url == source[0] and time.monotonic() < navigation['review_at']:
+        return True
+    try:
+        identity = await ticket_http.page_identity(tab)
+    except Exception:
+        return True
+    if identity[0] != url:
+        return True
+
+    _state.pop('http_area_navigation', None)
+    if identity == navigation.get('destination'):
+        _state['http_selected_area'] = selected
+        _state['http_ticket_navigation'] = (url, navigation['started'])
+        _state.pop('http_image_retry_due', None)
+    elif identity == source:
+        # Start a fresh catalog read on the normal cadence if the browser stayed put.
+        _state['http_next_read'] = max(_state.get('http_next_read', 0), navigation['retry_due'])
+    return False
+
+
 async def _tixcraft_http_snapshot(tab, config, ocr):
     script = ticket_http.CONST_SNAPSHOT_JS.replace('RESET_LOGIC', CONST_TIXCRAFT_DISCONNECT_RESET_JS).replace(
         'RESET_DATA', json.dumps(_tixcraft_disconnect_parameters())).replace('CAPTCHA_LOGIC', CONST_TIXCRAFT_CAPTCHA_ID_JS).replace(
         'NEED_IMAGE', json.dumps(bool(ocr and config.get('ocr_captcha', {}).get('enable'))))
+    read_started = time.monotonic()
     value = await tab.evaluate(script)
+    read_elapsed = time.monotonic() - read_started
     if not isinstance(value, dict) or not value.get('document_id'):
         return None
+    value['snapshot_read_started'] = read_started
+    value['snapshot_read_elapsed'] = read_elapsed
     if value.get('released'):
         await _tixcraft_finish_disconnect(config)
     return value
@@ -3071,16 +3129,54 @@ async def _tixcraft_check_captcha_refresh(tab, config, snapshot):
     return False
 
 
-def _tixcraft_http_phase(config, snapshot, stage):
-    identity = (snapshot['document_id'], snapshot.get('captcha'))
+def _tixcraft_http_phase(config, snapshot, stage, *, per_document=False):
+    document_id = snapshot['document_id']
+    captcha = snapshot.get('captcha')
+    now = time.monotonic()
     timing = _state.get('http_detail_timing')
-    if not timing or timing['identity'] != identity:
-        start = _state.get('http_ticket_navigation_started', time.monotonic()) if snapshot['document_id'].split('|', 1)[0] == _state.get('http_ticket_navigation_url') else time.monotonic()
-        timing = {'identity': identity, 'start': start, 'marks': {}}
+    if not timing or timing['document'] != document_id:
+        route, started = _state.pop('http_ticket_navigation', (None, None))
+        navigated = route == document_id.split('|', 1)[0]
+        timing = {
+            'document': document_id,
+            'start': started if navigated else now,
+            'reference': '進入選票頁指令' if navigated else '首次讀取選票表單',
+            'document_marks': set(),
+            'captcha': captcha,
+            'captcha_marks': set(),
+        }
         _state['http_detail_timing'] = timing
-    if stage not in timing['marks']:
-        timing['marks'][stage] = now = time.monotonic()
-        _tixcraft_http_log(config, '細部計時：%s，距進入選票頁指令 %.3f 秒。' % (stage, now - timing['start']))
+
+    if per_document and not timing.get('document_response_logged'):
+        response_start = snapshot.get('document_response_start_ms')
+        response_end = snapshot.get('document_response_end_ms')
+        if response_start and response_end:
+            timing['document_response_logged'] = True
+            _tixcraft_http_log(config, '細部計時：主文件首位元組 %.3f 秒，主文件接收完成 %.3f 秒，皆自瀏覽器開始導覽計算。' % (
+                response_start / 1000, response_end / 1000))
+
+    if timing['captcha'] != captcha:
+        timing['captcha'] = captcha
+        timing['captcha_marks'].clear()
+    marks = timing['document_marks'] if per_document else timing['captcha_marks']
+    if stage not in marks:
+        marks.add(stage)
+        if per_document:
+            interactive = snapshot.get('document_interactive_ms')
+            browser_read = snapshot.get('browser_read_started_ms')
+            if interactive and browser_read is not None:
+                _tixcraft_http_log(config, '細部計時：瀏覽器完成 HTML 解析 %.3f 秒，開始執行本次表單讀取 %.3f 秒，皆自瀏覽器開始導覽計算。' % (
+                    interactive / 1000, browser_read / 1000))
+            read_started = snapshot.get('snapshot_read_started')
+            read_elapsed = snapshot.get('snapshot_read_elapsed')
+            if read_started is not None and read_elapsed is not None:
+                message = '細部計時：本次表單讀取的 Chrome 指令往返 %.3f 秒。' % read_elapsed
+                if read_started >= timing['start']:
+                    message += ' 指令於%s後 %.3f 秒發出。' % (
+                        timing['reference'], read_started - timing['start'])
+                _tixcraft_http_log(config, message)
+        _tixcraft_http_log(config, '細部計時：%s，距%s %.3f 秒。' % (
+            stage, timing['reference'], now - timing['start']))
 
 
 def _tixcraft_http_form_parameters(config, snapshot, chosen, answer, submit):
@@ -3136,12 +3232,12 @@ async def _tixcraft_http_recognize(tab, config, snapshot, chosen, ocr, experimen
     return answer, prepared
 
 
-async def _tixcraft_http_ticket(tab, config, ocr):
+async def _tixcraft_http_ticket(tab, url, config, ocr):
     experiment = _state.setdefault('http_submit_experiment', config.get('advanced', {}).get('tixcraft_api_submit_experiment') is True)
     if time.monotonic() < _state.get('http_image_retry_due', 0):
         return True
     snapshot = await _tixcraft_http_snapshot(tab, config, ocr)
-    if not snapshot:
+    if not snapshot or snapshot['document_id'].split('|', 1)[0] != url:
         _tixcraft_http_wait(config, snapshot, '等待選票頁可讀取，尚未送出。')
         return True
     if snapshot.get('blocked'):
@@ -3154,25 +3250,24 @@ async def _tixcraft_http_ticket(tab, config, ocr):
         return True
     if _state.get('http_soldout_document') == snapshot['document_id']:
         return True
-    if not snapshot.get('supported') or not snapshot.get('rows'):
+    if snapshot.get('ready') == 'loading' or not snapshot.get('supported') or not snapshot.get('rows'):
         _tixcraft_http_wait(config, snapshot, '等待選票表單載入，尚未送出。')
         return True
+    _tixcraft_http_phase(config, snapshot, '選票表單已讀取', per_document=True)
+    if snapshot.get('has_captcha') and snapshot.get('captcha_ready'):
+        _tixcraft_http_phase(config, snapshot, '已讀到驗證碼圖片就緒')
     if not await _tixcraft_verify_current_area(tab, config, snapshot):
         return True
     if not await _tixcraft_check_captcha_refresh(tab, config, snapshot):
         return True
     preferences = _tixcraft_area_preferences(config)
-    _tixcraft_http_phase(config, snapshot, '選票表單已讀取')
     if not snapshot.get('captcha_ready'):
         _state['http_image_retry_due'] = time.monotonic() + max(.01, float(config.get('advanced', {}).get('tixcraft_http_image_retry_interval', .2)))
         _tixcraft_http_wait(config, snapshot, '等待驗證碼圖片載入完成，尚未辨識或送出。')
         return True  # Partial document/unfinished captcha is not sold out; never F5 here.
-    _tixcraft_http_phase(config, snapshot, '驗證碼圖片已載入')
     eligible, candidates = _tixcraft_ticket_candidates(snapshot, config)
     chosen = _tixcraft_pick_ticket_candidate(eligible, candidates, config)
     if chosen is None:
-        if snapshot.get('ready') == 'loading':
-            return True
         if util.is_auto_refresh_enabled() and await _tixcraft_action_allowed(tab, config, snapshot['document_id']):
             # Return to the known area catalog; subsequent updates only read HTML.
             parts = urlsplit(snapshot['document_id'].split('|', 1)[0]).path.split('/')
@@ -3227,6 +3322,8 @@ async def _tixcraft_http_ticket(tab, config, ocr):
 
 
 async def _tixcraft_http_main(tab, url, config, ocr):
+    if await _tixcraft_http_navigation_waiting(tab, url):
+        return True
     parsed = urlsplit(url)
     if parsed.hostname not in ('tixcraft.com', 'www.tixcraft.com') or not config.get('advanced', {}).get('tixcraft_http_api', True):
         return False
@@ -3235,7 +3332,7 @@ async def _tixcraft_http_main(tab, url, config, ocr):
     _state.setdefault('http_submit_experiment', config.get('advanced', {}).get('tixcraft_api_submit_experiment') is True)
     _state.setdefault('http_timing', {'start': time.monotonic(), 'last': time.monotonic()})
     if parsed.path.startswith('/ticket/ticket/'):
-        return await _tixcraft_http_ticket(tab, config, ocr)
+        return await _tixcraft_http_ticket(tab, url, config, ocr)
     return await _tixcraft_http_catalog(tab, url, config)
 
 async def _tixcraft_actions_paused(config_dict=None):
@@ -3433,8 +3530,8 @@ async def _watch_tixcraft_order_check(tab, config_dict):
     _state["order_check_watch"] = watch
     requests = watch["requests"]
 
-    def request(event, *_):
-        if _state.get("order_check_watch") is not watch:
+    async def request(event, *_):
+        if not isinstance(event, cdp.network.RequestWillBeSent) or _state.get("order_check_watch") is not watch:
             return
         pending = _state.get("tixcraft_submit_pending")
         if not pending or event.request.method != "GET" or event.type_ != cdp.network.ResourceType.XHR:
@@ -3453,15 +3550,19 @@ async def _watch_tixcraft_order_check(tab, config_dict):
             requests.pop(next(iter(requests)))
         requests[event.request_id] = (pending, ticket_url, origin, event.loader_id, False)
 
-    def response(event, *_):
+    async def response(event, *_):
+        if not isinstance(event, cdp.network.ResponseReceived) or _state.get("order_check_watch") is not watch:
+            return
         record = requests.get(event.request_id)
         if (record and event.response.status == 200 and event.loader_id == record[3]
                 and event.response.url == record[2] + "/ticket/check"):
             requests[event.request_id] = (*record[:4], True)
 
     async def finished(event, *_):
+        if not isinstance(event, cdp.network.LoadingFinished) or _state.get("order_check_watch") is not watch:
+            return
         record = requests.pop(event.request_id, None)
-        if not record or not record[4] or _state.get("order_check_watch") is not watch:
+        if not record or not record[4]:
             return
         pending, ticket_url, origin, _, _ = record
         if _state.get("tixcraft_submit_pending") != pending:
@@ -4008,6 +4109,7 @@ async def nodriver_ticketmaster_check_ip_block(tab, config_dict, current_url="")
 
 async def _stop_tixcraft_catalog_reads():
     catalog = _state.pop("http_catalog", {})
+    _state.pop("http_area_navigation", None)
     capture = _state.pop("http_entry_capture", {})
     tasks = {task for task in (catalog.get("task"), capture.get("future")) if task and not task.done()}
     if not tasks:

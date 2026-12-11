@@ -617,6 +617,9 @@ async def check_refresh_datetime_gate(tab, config_dict, state):
     if await check_and_handle_pause(config_dict) or await check_and_handle_quit(config_dict):
         return True
 
+    if current_str == state["target_str"] and state["reached"]:
+        return False
+
     if current_str:
         live_url = await nodriver_current_url_safe(tab)
         parsed = urllib.parse.urlsplit(live_url or "")
@@ -630,10 +633,6 @@ async def check_refresh_datetime_gate(tab, config_dict, state):
         state["reached"] = False
         state["last_countdown_print"] = 0
         state.pop('target_dt', None)
-
-    # If already reached, no gating
-    if state["reached"]:
-        return False
 
     if not str(current_str or '').strip():
         state['reached'] = True
@@ -1246,7 +1245,12 @@ async def _run_bot(args, session):
         if is_cityline_login_page(url) or is_kktix_login_page(url):
             cloudflare_checked = True
         if not cloudflare_checked and cloudflare_fail_count < 3:
+            check_started = time.monotonic()
             is_cloudflare = await detect_cloudflare_challenge(tab, show_debug=config_dict.get("advanced", {}).get("verbose", False))
+            if url.startswith(('https://tixcraft.com/ticket/ticket/', 'https://www.tixcraft.com/ticket/ticket/')):
+                elapsed = time.monotonic() - check_started
+                util.create_debug_logger(config_dict, enabled=True).log(
+                    '[TIXCRAFT HTTP] 細部計時：選票頁的網站驗證檢查耗時 %.3f 秒。' % elapsed)
             cloudflare_checked = True
             if is_cloudflare:
                 print("[CLOUDFLARE] Challenge page detected, attempting to solve...")
